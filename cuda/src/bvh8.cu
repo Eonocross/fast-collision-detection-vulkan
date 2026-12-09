@@ -493,6 +493,26 @@ __device__ __forceinline__ void bvh8PopTrail(
     level = nextLevel;
 }
 
+__device__ __forceinline__ bool bvh8AdjacentFace(
+    const uint4* adjacency, uint32_t vertex, uint32_t a, uint32_t b, uint32_t c
+) {
+    const uint4 lo = __ldg(adjacency + vertex * 2u);
+    const uint4 hi = __ldg(adjacency + vertex * 2u + 1u);
+    return anyEq4(lo, a) || anyEq4(hi, a) || anyEq4(lo, b) || anyEq4(hi, b) ||
+           anyEq4(lo, c) || anyEq4(hi, c);
+}
+
+__device__ __forceinline__ bool bvh8AdjacentEdges(
+    const uint4* adjacency, uint32_t a, uint32_t b, uint32_t c, uint32_t d
+) {
+    const uint4 loA = __ldg(adjacency + a * 2u);
+    const uint4 hiA = __ldg(adjacency + a * 2u + 1u);
+    if (anyEq4(loA, c) || anyEq4(hiA, c) || anyEq4(loA, d) || anyEq4(hiA, d)) return true;
+    const uint4 loB = __ldg(adjacency + b * 2u);
+    const uint4 hiB = __ldg(adjacency + b * 2u + 1u);
+    return anyEq4(loB, c) || anyEq4(hiB, c) || anyEq4(loB, d) || anyEq4(hiB, d);
+}
+
 // ---------- Kernel 3: Fused 8-wide FP16 BVH8 VT + EE Traversal ----------
 template <int TOP_K>
 __global__ void bvh8_query_both_kernel(
@@ -563,19 +583,14 @@ __global__ void bvh8_query_both_kernel(
                 const uint4 fv = __ldg(faceVertsOrdered + sl);
                 const uint32_t a = fv.x, b = fv.y, cc = fv.z;
                 if (v == a || v == b || v == cc) continue;
-                const uint4 adj0 = __ldg(vertAdj8 + v * 2u);
-                const uint4 adj1 = __ldg(vertAdj8 + v * 2u + 1u);
-                const bool isAdj = anyEq4(adj0, a) || anyEq4(adj1, a)
-                                || anyEq4(adj0, b) || anyEq4(adj1, b)
-                                || anyEq4(adj0, cc) || anyEq4(adj1, cc);
                 const float4 pa4 = __ldg(pos4 + a);
                 const float4 pb4 = __ldg(pos4 + b);
                 const float4 pc4 = __ldg(pos4 + cc);
                 const float d2 = bvhTriDistSqBounded(
                     make_float3(pa4.x, pa4.y, pa4.z), make_float3(pb4.x, pb4.y, pb4.z),
                     make_float3(pc4.x, pc4.y, pc4.z), p, r2);
-                if (isAdj && d2 >= LOCAL_CREASE_R2) continue;
                 if (d2 < r2) {
+                    if (d2 >= LOCAL_CREASE_R2 && bvh8AdjacentFace(vertAdj8, v, a, b, cc)) continue;
                     topId[topCnt] = fv.w;
                     topSlot[topCnt] = sl;
                     topD2[topCnt] = d2;
@@ -603,23 +618,12 @@ __global__ void bvh8_query_both_kernel(
                 const uint32_t pBase = curIdx << 3u;
                 if (hasWarm && mask != 0u) bvh8ClearWarmSlots<TOP_K>(mask, pBase, topSlot);
                 if (mask != 0u) {
-                    bool adjLoaded = false;
-                    uint4 adj0 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
-                    uint4 adj1 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
                     while (mask != 0u) {
                         const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                         mask &= (mask - 1u);
                         const uint4 fv = __ldg(faceVertsOrdered + pBase + c);
                         const uint32_t a = fv.x, b = fv.y, cc = fv.z;
                         if (v == a || v == b || v == cc) continue;
-                        if (!adjLoaded) {
-                            adj0 = __ldg(vertAdj8 + v * 2u);
-                            adj1 = __ldg(vertAdj8 + v * 2u + 1u);
-                            adjLoaded = true;
-                        }
-                        const bool isAdj = anyEq4(adj0, a) || anyEq4(adj1, a)
-                                        || anyEq4(adj0, b) || anyEq4(adj1, b)
-                                        || anyEq4(adj0, cc) || anyEq4(adj1, cc);
                         const float4 pa4 = __ldg(pos4 + a);
                         const float4 pb4 = __ldg(pos4 + b);
                         const float4 pc4 = __ldg(pos4 + cc);
@@ -630,8 +634,8 @@ __global__ void bvh8_query_both_kernel(
                             p, r2
                         );
                         // Keep 1-ring pairs inside the crease radius (PR #6, matching ST-kNN & oracle).
-                        if (isAdj && d2 >= LOCAL_CREASE_R2) continue;
                         if (d2 < r2) {
+                            if (d2 >= LOCAL_CREASE_R2 && bvh8AdjacentFace(vertAdj8, v, a, b, cc)) continue;
                             topChanged = true;
                             if (topCnt < static_cast<uint32_t>(TOP_K)) {
                                 topId[topCnt] = fv.w;
@@ -763,16 +767,12 @@ __global__ void bvh8_query_both_kernel(
                 if (ov.z <= origE) continue;
                 const uint32_t v0 = ov.x, v1 = ov.y;
                 if (u0 == v0 || u0 == v1 || u1 == v0 || u1 == v1) continue;
-                const uint4 u0a0 = __ldg(vertAdj8 + u0 * 2u),  u0a1 = __ldg(vertAdj8 + u0 * 2u + 1u);
-                const uint4 u1a0 = __ldg(vertAdj8 + u1 * 2u),  u1a1 = __ldg(vertAdj8 + u1 * 2u + 1u);
-                const bool isAdjE = anyEq4(u0a0, v0) || anyEq4(u0a1, v0) || anyEq4(u1a0, v0) || anyEq4(u1a1, v0)
-                                 || anyEq4(u0a0, v1) || anyEq4(u0a1, v1) || anyEq4(u1a0, v1) || anyEq4(u1a1, v1);
                 const float4 q04 = __ldg(pos4 + v0);
                 const float4 q14 = __ldg(pos4 + v1);
                 const float d2 = bvhEdgeDistSqFast(p0, d1, aLen2, invA,
                     make_float3(q04.x, q04.y, q04.z), make_float3(q14.x, q14.y, q14.z));
-                if (isAdjE && d2 >= LOCAL_CREASE_R2) continue;
                 if (d2 < r2) {
+                    if (d2 >= LOCAL_CREASE_R2 && bvh8AdjacentEdges(vertAdj8, u0, u1, v0, v1)) continue;
                     topId[topCnt] = ov.z;
                     topSlot[topCnt] = sl;
                     topD2[topCnt] = d2;
@@ -855,24 +855,12 @@ __global__ void bvh8_query_both_kernel(
                 }
                 if (hasWarm && mask != 0u) bvh8ClearWarmSlots<TOP_K>(mask, pBase, topSlot);
                 if (mask != 0u) {
-                    bool adjLoaded = false;
-                    uint4 u0a0 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
-                    uint4 u0a1 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
-                    uint4 u1a0 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
-                    uint4 u1a1 = make_uint4(INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID);
                     while (mask != 0u) {
                         const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                         mask &= (mask - 1u);
                         const uint4 ov = __ldg(edgeVertsOrdered + pBase + c);
                         const uint32_t v0 = ov.x, v1 = ov.y;
                         if (u0 == v0 || u0 == v1 || u1 == v0 || u1 == v1) continue;
-                        if (!adjLoaded) {
-                            u0a0 = __ldg(vertAdj8 + u0 * 2u);     u0a1 = __ldg(vertAdj8 + u0 * 2u + 1u);
-                            u1a0 = __ldg(vertAdj8 + u1 * 2u);     u1a1 = __ldg(vertAdj8 + u1 * 2u + 1u);
-                            adjLoaded = true;
-                        }
-                        const bool isAdjE = anyEq4(u0a0, v0) || anyEq4(u0a1, v0) || anyEq4(u1a0, v0) || anyEq4(u1a1, v0)
-                                         || anyEq4(u0a0, v1) || anyEq4(u0a1, v1) || anyEq4(u1a0, v1) || anyEq4(u1a1, v1);
                         const float4 q04 = __ldg(pos4 + v0);
                         const float4 q14 = __ldg(pos4 + v1);
                         const float d2 = bvhEdgeDistSqFast(
@@ -880,8 +868,8 @@ __global__ void bvh8_query_both_kernel(
                             make_float3(q04.x, q04.y, q04.z),
                             make_float3(q14.x, q14.y, q14.z)
                         );
-                        if (isAdjE && d2 >= LOCAL_CREASE_R2) continue;
                         if (d2 < r2) {
+                            if (d2 >= LOCAL_CREASE_R2 && bvh8AdjacentEdges(vertAdj8, u0, u1, v0, v1)) continue;
                             topChanged = true;
                             if (topCnt < static_cast<uint32_t>(TOP_K)) {
                                 topId[topCnt] = ov.z;

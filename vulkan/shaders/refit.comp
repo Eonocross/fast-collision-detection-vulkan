@@ -1,0 +1,102 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define FCD_REFIT
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+const uint tileSize = 512u;
+shared vec3 inputLo[584], inputHi[584];
+
+uint packOutward(vec2 values, bool upper) {
+    return outwardHalf(values.x, upper) | (outwardHalf(values.y, upper) << 16u);
+}
+
+void writeVec3(uint offset, vec3 value) {
+    for (uint axis = 0; axis < 3; ++axis) words[offset + axis] = floatBitsToUint(value[axis]);
+}
+
+void main() {
+    const uint faceMeta = 0u, edgeMeta = 1u;
+    Tree face = treeAt(faceMeta);
+    if (pc.level == 0u && gl_WorkGroupID.x == 0u && gl_LocalInvocationID.x == 0u) {
+        words[face.counter] = 0u;
+        words[treeAt(edgeMeta).counter] = 0u;
+        if (pc.workOffset != 0u)
+            for (uint i = 0; i < 8; ++i) words[pc.workOffset + i] = 0u;
+    }
+    uint shift = 3u * pc.level;
+    uint faceTiles = (pc.level > face.root) ? 0u : divUp(divUp(face.primitiveCount, shift), 9);
+    bool edge = gl_WorkGroupID.x >= faceTiles;
+    Tree tree = edge ? treeAt(edgeMeta) : face;
+    uint meta = edge ? edgeMeta : faceMeta;
+    uint tile = edge ? gl_WorkGroupID.x - faceTiles : gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint count = divUp(tree.primitiveCount, shift);
+    uint inputScratch = (pc.level & 1u) != 0 ? tree.scratchA : tree.scratchB;
+    uint outputScratch = (pc.level & 1u) != 0 ? tree.scratchB : tree.scratchA;
+
+    for (uint slot = lane; slot < tileSize; slot += gl_WorkGroupSize.x) {
+        uint index = tile * tileSize + slot;
+        vec3 lo = vec3(uintBitsToFloat(0x7f800000u));
+        vec3 hi = -lo;
+        if (index < count) {
+            if (pc.level == 0) {
+                uvec4 ids = primitive(tree, index);
+                vec3 a = position(ids.x), b = position(ids.y);
+                vec3 c = edge ? b : position(ids.z);
+                lo = min(min(a, b), c);
+                hi = max(max(a, b), c);
+            } else {
+                lo = loadVec3(inputScratch + 6u * index);
+                hi = loadVec3(inputScratch + 6u * index + 3u);
+            }
+        }
+        inputLo[slot] = lo;
+        inputHi[slot] = hi;
+    }
+    barrier();
+
+    uint readBase = 0, writeBase = 512;
+    for (uint sublevel = 0; sublevel < 3 && pc.level + sublevel <= tree.root; ++sublevel) {
+        uint nodesPerTile = tileSize >> (3u * (sublevel + 1u));
+        uint nodesAtLevel = divUp(count, 3u * (sublevel + 1u));
+        if (lane < nodesPerTile) {
+            uint node = tile * nodesPerTile + lane;
+            vec3 lo = vec3(uintBitsToFloat(0x7f800000u));
+            vec3 hi = -lo;
+            if (node < nodesAtLevel) {
+                uint base = (tree.bounds >> 2u) + (levelOffset(meta, pc.level + sublevel) + node) * 6u;
+                uvec4 loX, loY, loZ, hiX, hiY, hiZ;
+                for (uint pair = 0; pair < 4; ++pair) {
+                    uint child = readBase + lane * 8u + pair * 2u;
+                    vec3 a = inputLo[child], b = inputLo[child + 1];
+                    vec3 c = inputHi[child], d = inputHi[child + 1];
+                    lo = min(lo, min(a, b));
+                    hi = max(hi, max(c, d));
+                    loX[pair] = packOutward(vec2(a.x, b.x), false);
+                    loY[pair] = packOutward(vec2(a.y, b.y), false);
+                    loZ[pair] = packOutward(vec2(a.z, b.z), false);
+                    hiX[pair] = packOutward(vec2(c.x, d.x), true);
+                    hiY[pair] = packOutward(vec2(c.y, d.y), true);
+                    hiZ[pair] = packOutward(vec2(c.z, d.z), true);
+                }
+                vectors[base + 0u] = uvec4(loX.xy, hiX.xy);
+                vectors[base + 1u] = uvec4(loY.xy, hiY.xy);
+                vectors[base + 2u] = uvec4(loZ.xy, hiZ.xy);
+                vectors[base + 3u] = uvec4(loX.zw, hiX.zw);
+                vectors[base + 4u] = uvec4(loY.zw, hiY.zw);
+                vectors[base + 5u] = uvec4(loZ.zw, hiZ.zw);
+            }
+            if (sublevel < 2) {
+                inputLo[writeBase + lane] = lo;
+                inputHi[writeBase + lane] = hi;
+            } else if (pc.level + 3u <= tree.root) {
+                writeVec3(outputScratch + 6u * tile, lo);
+                writeVec3(outputScratch + 6u * tile + 3u, hi);
+            }
+        }
+        if (sublevel < 2) barrier();
+        readBase = writeBase;
+        writeBase += nodesPerTile;
+    }
+}

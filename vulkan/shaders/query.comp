@@ -1,0 +1,368 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifdef FCD_NATIVE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#ifdef FCD_SUBGROUP_EMIT
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_x_id = 1) in;
+layout(constant_id = 0) const uint queryMode = 0u;
+layout(constant_id = 2) const bool countWork = false;
+const float crease2 = 0.0024 * 0.0024;
+
+float squared(vec3 v) { return dot(v, v); }
+
+float pointSegment2(vec3 p, vec3 a, vec3 b) {
+    vec3 ab = b - a, ap = p - a;
+    float len2 = squared(ab);
+    float t = len2 > 0.0 ? clamp(dot(ap, ab) / len2, 0.0, 1.0) : 0.0;
+    return squared(fma(ab, vec3(-t), ap));
+}
+
+float pointTriangle2(vec3 p, vec3 a, vec3 b, vec3 c, float limit) {
+    vec3 ab = b - a, ac = c - a, ap = p - a;
+    vec3 n = cross(ab, ac);
+    float n2 = squared(n);
+    if (n2 == 0.0)
+        return min(pointSegment2(p, a, b), min(pointSegment2(p, a, c), pointSegment2(p, b, c)));
+    float height = dot(ap, n);
+    if (height * height > limit * n2) return 1.0e20;
+
+    float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return squared(ap);
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return squared(bp);
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 != d3)
+        return squared(fma(ab, vec3(-(d1 / (d1 - d3))), ap));
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return squared(cp);
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 != d6)
+        return squared(fma(ac, vec3(-(d2 / (d2 - d6))), ap));
+    float va = d3 * d6 - d5 * d4;
+    float e43 = d4 - d3, e56 = d5 - d6;
+    if (va <= 0.0 && e43 >= 0.0 && e56 >= 0.0 && e43 + e56 > 0.0)
+        return squared(fma(c - b, vec3(-(e43 / (e43 + e56))), bp));
+    return height * height / n2;
+}
+
+float edgeEdge2(vec3 p, vec3 u, float a, float invA, vec3 q, vec3 end) {
+    vec3 r = p - q, v = end - q;
+    float e = squared(v);
+    float b = dot(u, v), c = dot(u, r), f = dot(v, r);
+    float denom = fma(a, e, -(b * b));
+    float s = denom > 1.0e-12 * a * e ? clamp(fma(b, f, -(c * e)) / denom, 0.0, 1.0) : 0.0;
+    float tNumerator = fma(b, s, f);
+    float t = 0.0;
+    if (tNumerator <= 0.0) {
+        s = clamp(-c * invA, 0.0, 1.0);
+    } else if (tNumerator >= e) {
+        t = 1.0;
+        s = clamp((b - c) * invA, 0.0, 1.0);
+    } else {
+        t = tNumerator / e;
+    }
+    return squared(fma(u, vec3(s), r) - v * t);
+}
+
+uvec4 read4(uint offset) {
+    return vectors[offset >> 2u];
+}
+
+bool adjacent(uvec4 a, uvec4 b, uint vertex) {
+    return any(equal(a, uvec4(vertex))) || any(equal(b, uvec4(vertex)));
+}
+
+struct Query {
+    uvec4 src;
+    vec3 p, direction;
+    float length2, invLength2;
+};
+
+float candidateDistance(Tree tree, Query query, bool edge, uint slot, float limit, inout uint distanceTests) {
+    uvec4 hit = primitive(tree, slot);
+    uvec4 src = query.src;
+    if (hit.x == src.x || hit.y == src.x || hit.x == src.y || hit.y == src.y ||
+        (edge ? hit.z <= src.z : hit.z == src.x)) return 1.0e20;
+    if (countWork) ++distanceTests;
+    vec3 a = position(hit.x), b = position(hit.y);
+    float distance2 = edge
+        ? edgeEdge2(query.p, query.direction, query.length2, query.invLength2, a, b)
+        : pointTriangle2(query.p, a, b, position(hit.z), limit);
+    if (distance2 < limit && distance2 >= crease2) {
+        uint first = pc.adjacency + 8u * src.x;
+        uvec4 adj0 = read4(first), adj1 = read4(first + 4u);
+        bool local = adjacent(adj0, adj1, hit.x) || adjacent(adj0, adj1, hit.y);
+        if (!local && edge) {
+            uint second = pc.adjacency + 8u * src.y;
+            uvec4 adj2 = read4(second), adj3 = read4(second + 4u);
+            local = adjacent(adj2, adj3, hit.x) || adjacent(adj2, adj3, hit.y);
+        } else if (!edge) {
+            local = local || adjacent(adj0, adj1, hit.z);
+        }
+        if (local) return 1.0e20;
+    }
+    return distance2;
+}
+
+uint testBoundsQuadF32(uint block, vec3 lo, vec3 hi, float limit) {
+    const vec2 zero = vec2(0);
+    uvec4 axis = vectors[block + 2u];
+    vec2 gap0 = max(max(unpackHalf2x16(axis.x) - hi.z, lo.z - unpackHalf2x16(axis.z)), zero);
+    vec2 gap1 = max(max(unpackHalf2x16(axis.y) - hi.z, lo.z - unpackHalf2x16(axis.w)), zero);
+    vec2 d0 = gap0 * gap0;
+    vec2 d1 = gap1 * gap1;
+
+    axis = vectors[block + 1u];
+    gap0 = max(max(unpackHalf2x16(axis.x) - hi.y, lo.y - unpackHalf2x16(axis.z)), zero);
+    gap1 = max(max(unpackHalf2x16(axis.y) - hi.y, lo.y - unpackHalf2x16(axis.w)), zero);
+    d0 = fma(gap0, gap0, d0);
+    d1 = fma(gap1, gap1, d1);
+
+    axis = vectors[block + 0u];
+    gap0 = max(max(unpackHalf2x16(axis.x) - hi.x, lo.x - unpackHalf2x16(axis.z)), zero);
+    gap1 = max(max(unpackHalf2x16(axis.y) - hi.x, lo.x - unpackHalf2x16(axis.w)), zero);
+    d0 = fma(gap0, gap0, d0);
+    d1 = fma(gap1, gap1, d1);
+
+    bvec2 accepted0 = lessThanEqual(d0, vec2(limit));
+    bvec2 accepted1 = lessThanEqual(d1, vec2(limit));
+    return (uint(accepted0.x) << 0u) | (uint(accepted0.y) << 1u) | (uint(accepted1.x) << 2u) | (uint(accepted1.y) << 3u);
+}
+
+uint testChildrenF32(uint base, vec3 lo, vec3 hi, float limit) {
+    uint block = base >> 2u;
+    return testBoundsQuadF32(block, lo, hi, limit) |
+           (testBoundsQuadF32(block + 3u, lo, hi, limit) << 4u);
+}
+
+#ifdef FCD_NATIVE_FP16
+uint testBoundsQuadF16(uint block, f16vec3 lo, f16vec3 hi, float16_t limit) {
+    const f16vec2 zero = f16vec2(0);
+    uvec4 axis = vectors[block + 2u];
+    f16vec2 gap0 = max(max(unpackFloat2x16(axis.x) - hi.z, lo.z - unpackFloat2x16(axis.z)), zero);
+    f16vec2 gap1 = max(max(unpackFloat2x16(axis.y) - hi.z, lo.z - unpackFloat2x16(axis.w)), zero);
+    f16vec2 d0 = gap0 * gap0;
+    f16vec2 d1 = gap1 * gap1;
+
+    axis = vectors[block + 1u];
+    gap0 = max(max(unpackFloat2x16(axis.x) - hi.y, lo.y - unpackFloat2x16(axis.z)), zero);
+    gap1 = max(max(unpackFloat2x16(axis.y) - hi.y, lo.y - unpackFloat2x16(axis.w)), zero);
+    d0 = fma(gap0, gap0, d0);
+    d1 = fma(gap1, gap1, d1);
+
+    axis = vectors[block + 0u];
+    gap0 = max(max(unpackFloat2x16(axis.x) - hi.x, lo.x - unpackFloat2x16(axis.z)), zero);
+    gap1 = max(max(unpackFloat2x16(axis.y) - hi.x, lo.x - unpackFloat2x16(axis.w)), zero);
+    d0 = fma(gap0, gap0, d0);
+    d1 = fma(gap1, gap1, d1);
+
+    bvec2 accepted0 = lessThanEqual(d0, f16vec2(limit));
+    bvec2 accepted1 = lessThanEqual(d1, f16vec2(limit));
+    return (uint(accepted0.x) << 0u) | (uint(accepted0.y) << 1u) | (uint(accepted1.x) << 2u) | (uint(accepted1.y) << 3u);
+}
+
+uint testChildrenF16(uint base, f16vec3 lo, f16vec3 hi, float16_t limit) {
+    uint block = base >> 2u;
+    return testBoundsQuadF16(block, lo, hi, limit) |
+           (testBoundsQuadF16(block + 3u, lo, hi, limit) << 4u);
+}
+
+f16vec3 roundedQuery(vec3 value, bool upper) {
+    uint x = outwardHalf(value.x, upper);
+    uint y = outwardHalf(value.y, upper);
+    uint z = outwardHalf(value.z, upper);
+    return f16vec3(unpackFloat2x16(x | (y << 16)), unpackFloat2x16(z).x);
+}
+
+float16_t halfRadius(float radius2) {
+    return unpackFloat2x16(outwardHalf(radius2 * 1.005 + 1.0e-6, true)).x;
+}
+#endif
+
+void consider(Tree tree, Query query, bool edge, uint slot, inout uvec4 slots, inout vec4 distances, inout uint distanceTests) {
+    float d2 = candidateDistance(tree, query, edge, slot, distances.w, distanceTests);
+    if (d2 >= distances.w) return;
+    if (d2 >= distances.z) {
+        slots.w = slot;
+        distances.w = d2;
+    } else if (d2 >= distances.y) {
+        slots.zw = uvec2(slot, slots.z);
+        distances.zw = vec2(d2, distances.z);
+    } else if (d2 >= distances.x) {
+        slots.yzw = uvec3(slot, slots.yz);
+        distances.yzw = vec3(d2, distances.yz);
+    } else {
+        slots = uvec4(slot, slots.xyz);
+        distances = vec4(d2, distances.xyz);
+    }
+}
+
+void detect(Tree tree, uint meta, bool edge, uint lane, out uint id, out uvec4 partners, out uint count, out uvec4 work) {
+    work = uvec4(0);
+    uint vertex = edge ? 0u : words[tree.order + lane];
+    uvec4 src = edge ? primitive(tree, lane) : uvec4(vertex);
+    id = src.z;
+    vec3 p = position(src.x), q = position(src.y), direction = q - p;
+    float length2 = squared(direction);
+    vec3 lo = min(p, q), hi = max(p, q);
+#ifdef FCD_NATIVE_FP16
+#ifdef FCD_PURE_HALF_BOUNDS
+    const bool useHalf = true;
+#else
+    const bool useHalf = all(lessThan(max(abs(lo), abs(hi)), vec3(65504.0)));
+#endif
+    f16vec3 halfLo = roundedQuery(lo, false), halfHi = roundedQuery(hi, true);
+#endif
+    Query query = Query(src, p, direction, length2, 1.0 / max(length2, 1.0e-12));
+    vec4 distances = vec4(pc.radius2);
+    uvec4 slots = uvec4(invalidId);
+    uint warm = tree.warm + lane;
+    uvec4 old = uvec4(invalidId);
+    for (uint k = 0; k < 4; ++k) {
+        old[k] = words[warm + k * tree.queryCount];
+        if (old[k] == invalidId) break;
+        consider(tree, query, edge, old[k], slots, distances, work.z);
+    }
+    if (countWork) work.w = uint(slots.x != invalidId) + uint(slots.y != invalidId) +
+                            uint(slots.z != invalidId) + uint(slots.w != invalidId);
+    bool hasWarm = slots.x != invalidId;
+#ifdef FCD_NATIVE_FP16
+    float16_t radiusH = halfRadius(distances.w);
+#endif
+
+    uint level = tree.root, node = 0;
+    uint nearSiblings = 0u, farSiblings = 0u;
+    while (distances.w > 0.0) {
+        if (countWork) ++work.x;
+        uint flatIndex = levelOffset(meta, level) + node;
+        uint base = tree.bounds + flatIndex * 24u;
+#ifdef FCD_NATIVE_FP16
+        uint mask = useHalf ? testChildrenF16(base, halfLo, halfHi, radiusH)
+                            : testChildrenF32(base, lo, hi, distances.w);
+#else
+        uint mask = testChildrenF32(base, lo, hi, distances.w);
+#endif
+        uint first = node * 8u;
+        if (edge && mask != 0) {
+            uint start = src.w >> (3u * level);
+            if (start > first) mask &= 0xffu << min(8u, start - first);
+            uint ids = tree.idMasks + 8u * flatIndex;
+            bvec4 low = greaterThan(read4(ids), uvec4(id));
+            bvec4 high = greaterThan(read4(ids + 4u), uvec4(id));
+            mask &= uint(low.x) | (uint(low.y) << 1) | (uint(low.z) << 2) | (uint(low.w) << 3) |
+                    (uint(high.x) << 4) | (uint(high.y) << 5) | (uint(high.z) << 6) | (uint(high.w) << 7);
+        }
+        if (level == 0) {
+            if (hasWarm && mask != 0) {
+                for (uint k = 0; k < 4; ++k) {
+                    uint offset = slots[k] - first;
+                    if (offset < 8u) mask &= ~(1u << offset);
+                }
+            }
+#ifdef FCD_NATIVE_FP16
+            float oldRadius = distances.w;
+#endif
+            while (mask != 0 && distances.w > 0.0) {
+                uint child = uint(findLSB(mask));
+                mask &= mask - 1u;
+                uint slot = first + child;
+                if (slot >= tree.primitiveCount) continue;
+                if (countWork) ++work.y;
+                consider(tree, query, edge, slot, slots, distances, work.z);
+            }
+#ifdef FCD_NATIVE_FP16
+            if (useHalf && distances.w < oldRadius) radiusH = halfRadius(distances.w);
+#endif
+        } else if (mask != 0) {
+            uint child = uint(findLSB(mask));
+            uint ancestorSlot = level - 1u;
+            int bitOffset = int((ancestorSlot & 3u) * 8u);
+            uint pending = mask & (mask - 1u);
+            if (ancestorSlot < 4u)
+                nearSiblings = bitfieldInsert(nearSiblings, pending, bitOffset, 8);
+            else
+                farSiblings = bitfieldInsert(farSiblings, pending, bitOffset, 8);
+            node = first + child;
+            --level;
+            continue;
+        }
+
+        if ((nearSiblings | farSiblings) == 0u) break;
+        bool useNear = nearSiblings != 0u;
+        uint bank = useNear ? nearSiblings : farSiblings;
+        uint slotInBank = uint(findLSB(bank)) >> 3u;
+        uint parentLevel = slotInBank + (useNear ? 1u : 5u);
+        uint bitOffset = slotInBank * 8u;
+        uint pending = (bank >> bitOffset) & 0xffu;
+        uint child = uint(findMSB(pending));
+        if (useNear) nearSiblings ^= 1u << (bitOffset + child);
+        else farSiblings ^= 1u << (bitOffset + child);
+        uint parentNode = node >> (3u * (parentLevel - level));
+        node = parentNode * 8u + child;
+        level = parentLevel - 1u;
+    }
+    count = uint(slots.x != invalidId) + uint(slots.y != invalidId) +
+            uint(slots.z != invalidId) + uint(slots.w != invalidId);
+    if (any(notEqual(old, slots))) {
+        for (uint i = 0; i < count; ++i) words[warm + i * tree.queryCount] = slots[i];
+        if (count < 4) words[warm + count * tree.queryCount] = invalidId;
+    }
+    partners = uvec4(invalidId);
+    for (uint i = 0; i < count; ++i) {
+        uvec4 hit = primitive(tree, slots[i]);
+        partners[i] = edge ? hit.z : hit.w;
+    }
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    bool edge = queryMode == 2u;
+    if (queryMode == 0u) {
+        uint faceGroups = (treeAt(0).queryCount + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x;
+        edge = group >= faceGroups;
+        if (edge) group -= faceGroups;
+    }
+    uint meta = uint(edge);
+    Tree tree = treeAt(meta);
+    uint lane = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uint id = 0, count = 0;
+    uvec4 partners = uvec4(invalidId);
+    uvec4 work = uvec4(0);
+    if (lane < tree.queryCount) detect(tree, meta, edge, lane, id, partners, count, work);
+    if (countWork) {
+        uint offset = pc.workOffset + 4u * meta;
+#ifdef FCD_SUBGROUP_EMIT
+        work = subgroupAdd(work);
+        if (subgroupElect())
+#endif
+            for (uint i = 0; i < 4; ++i)
+                if (work[i] != 0u) atomicAdd(words[offset + i], work[i]);
+    }
+
+    uint offset;
+#ifdef FCD_SUBGROUP_EMIT
+    uint total = subgroupAdd(count);
+    if (total == 0) return;
+    uint base = 0;
+    if (subgroupElect()) base = atomicAdd(words[tree.counter], total);
+    offset = subgroupBroadcastFirst(base) + subgroupExclusiveAdd(count);
+#else
+    if (count == 0) return;
+    offset = atomicAdd(words[tree.counter], count);
+#endif
+    uint capacity = tree.queryCount * 4u;
+    for (uint i = 0; i < count && offset + i < capacity; ++i) {
+        words[tree.results + offset + i] = id;
+        words[tree.results + capacity + offset + i] = partners[i];
+    }
+}

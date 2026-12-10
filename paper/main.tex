@@ -2,9 +2,15 @@
 % Switch to \documentclass[acmtog,anonymous,review]{acmart} for blind submission.
 \documentclass[acmtog,authorversion,nonacm]{acmart}
 
+\setcopyright{none}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\acmJournal{TOG}
+
 % acmart already loads amsmath, amsthm, booktabs, graphicx, microtype, newtxmath, and xcolor.
 \usepackage{multirow}
 \usepackage{enumitem}
+\setlength{\emergencystretch}{1.5em}
 
 % ACM citation style (author-year, standard for SIGGRAPH / TOG)
 \citestyle{acmauthoryear}
@@ -53,9 +59,9 @@
   \centering
   \includegraphics[width=\textwidth]{figures/st_knn_fig1.png}
   \caption{\textbf{Spatio-Temporal Neighbor Caching (\STNC{}) pipeline.}
-  (a)~Each query primitive $e_q$ gathers a bounded candidate pool from temporal reuse, query-mesh neighbors (Graph-JFA), amortized CFL-gated spatial discovery, bidirectional reverse feedback, and target-mesh adjacency.
-  (b)~Exact squared-distance ranking maintains a register-resident Top-$K$ cache ($K=4$).
-  (c)~Pairs within radius $r$ emit as active contacts and seed substep $t+1$.}
+  \textbf{(a)}~Each query primitive $e_q$ gathers a bounded candidate pool from temporal reuse, query-mesh neighbors (Graph-JFA), amortized CFL-gated spatial discovery, bidirectional reverse feedback, and target-mesh adjacency.
+  \textbf{(b)}~Exact squared-distance ranking maintains a register-resident Top-$K$ cache ($K=4$).
+  \textbf{(c)}~Pairs within radius $r$ emit as active contacts and seed substep $t+1$.}
   \label{fig:teaser}
 \end{teaserfigure}
 

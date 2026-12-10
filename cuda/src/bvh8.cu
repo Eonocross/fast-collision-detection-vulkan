@@ -564,9 +564,7 @@ __device__ __forceinline__ void bvh8PopTrail(
 }
 
 // ---------- Kernel 3: 8-wide BVH8 VT + EE Traversal (FP16 nodes, FP32 distance math) ----------
-// PART: 0 = fused VT+EE grid, 1 = VT-only grid, 2 = EE-only grid (blockIdx offset by vtTgCount).
-// Split launches let each half compile with its own register allocation.
-template <int TOP_K, bool boxTest, int PART, bool RingMore>
+template <int TOP_K, bool boxTest, bool RingMore>
 __global__ void bvh8_query_both_kernel(
     FCD_BVH_GRID_CONSTANT const Bvh8CudaParams faceU,
     FCD_BVH_GRID_CONSTANT const Bvh8CudaParams edgeU,
@@ -592,10 +590,10 @@ __global__ void bvh8_query_both_kernel(
     const bool endpoint = (faceU.predictScale < 0.0f);
     if (endpoint && fastFlag && (*fastFlag == 0u)) return;
     const bool midpoint = (faceU.predictScale > 0.0f) && fastFlag && (*fastFlag != 0u);
-    const uint32_t tgId = blockIdx.x + (PART == 2 ? vtTgCount : 0u);
+    const uint32_t tgId = blockIdx.x;
     const uint32_t lid = threadIdx.x;
     const uint32_t tgSize = blockDim.x;
-    const bool vtBlock = (PART == 1) ? true : ((PART == 2) ? false : (tgId < vtTgCount));
+    const bool vtBlock = (tgId < vtTgCount);
 
     unsigned long long trail = 0ull;
     uint32_t topId[TOP_K];
@@ -1144,18 +1142,17 @@ cudaError_t launchBvh8(
     const uint32_t* midFastFlag = swept ? d_fastFlag : nullptr;
     uint2* midRanges = swept ? d_sweptRanges : nullptr;
     const bool boxTest = (faceU.queryRadius < FCD_BVH8_BOX_TEST_RADIUS);
-    #define LAUNCH_BVH8_Q_PART(K, BT, PART, GRID, FU, EU, QP, FF, PVT, PEE, SR) \
-        (ringMore ? bvh8_query_both_kernel<K, BT, PART, true> : bvh8_query_both_kernel<K, BT, PART, false>)<<<GRID, qTgSize, 0, stream>>>( \
+    #define LAUNCH_BVH8_Q_IMPL(K, BT, FU, EU, QP, FF, PVT, PEE, SR) \
+        (ringMore ? bvh8_query_both_kernel<K, BT, true> : bvh8_query_both_kernel<K, BT, false>)<<<totalBlocks, qTgSize, 0, stream>>>( \
             FU, EU, vtTgCount, QP, d_vertOrder, \
             d_faceVertsOrdered, d_edgeVertsOrdered, d_edgeChildMaxIDs, d_faceNodes, d_edgeNodes, \
             d_pairCounts, d_vtPairV, d_vtPairF, d_eePair0, d_eePair1, d_vertAdj8, FF, PVT, PEE, SR)
     #define LAUNCH_BVH8_Q(K, FU, EU, QP, FF, PVT, PEE, SR) \
         do { \
             if (boxTest) { \
-                LAUNCH_BVH8_Q_PART(K, true, 0, totalBlocks, FU, EU, QP, FF, PVT, PEE, SR); \
+                LAUNCH_BVH8_Q_IMPL(K, true, FU, EU, QP, FF, PVT, PEE, SR); \
             } else { \
-                if (vtTgCount) LAUNCH_BVH8_Q_PART(K, false, 1, vtTgCount, FU, EU, QP, FF, PVT, PEE, SR); \
-                if (eeTgCount) LAUNCH_BVH8_Q_PART(K, false, 2, eeTgCount, FU, EU, QP, FF, PVT, PEE, SR); \
+                LAUNCH_BVH8_Q_IMPL(K, false, FU, EU, QP, FF, PVT, PEE, SR); \
             } \
         } while (0)
 
@@ -1216,7 +1213,7 @@ cudaError_t launchBvh8(
         bvh8_clear_fast_flag_kernel<<<1, 1, 0, stream>>>(d_fastFlag);
     }
     #undef LAUNCH_BVH8_Q
-    #undef LAUNCH_BVH8_Q_PART
+    #undef LAUNCH_BVH8_Q_IMPL
 
     return cudaGetLastError();
 }

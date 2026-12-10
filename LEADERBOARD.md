@@ -38,9 +38,9 @@ Tiers are defined by **recall target, not by algorithm name**. Any method with t
 
 | Method | Tier | Config | Sum GPU ms | Avg VT Crit | Avg EE Crit | Avg VT Top-4 | Avg EE Top-4 | Status |
 |---|---|---|---:|---:|---:|---:|---:|---|
-| `bvh8` | Tier 1 (Exact `100%`) | `exact, s=1` | **5.915 ms** | 100.0% | 100.0% | 100.0% | 100.0% | PASS |
+| `bvh8` | Tier 1 (Exact `100%`) | `exact, s=1` | **5.712 ms** | 100.0% | 100.0% | 100.0% | 100.0% | PASS |
 | `bvh8` | Tier 2 (`≥99.5%`) | — | — | — | — | — | — | *(open)* |
-| `bvh8` | Tier 3 (`≥95%`) | `amort, s=2` | **4.093 ms** | 100.0% | 98.3% | 98.9% | 97.9% | PASS |
+| `bvh8` | Tier 3 (`≥95%`) | `amort, s=2` | **4.001 ms** | 100.0% | 98.3% | 98.9% | 97.9% | PASS |
 | `st-knn` | Tier 1 (Exact `100%`) | — | — | — | — | — | — | — |
 | `st-knn` | Tier 2 (`≥99.5%`) | `hash s=2` | **4.579 ms** | 99.9% | 99.9% | 99.8% | 99.6% | PASS |
 | `st-knn` | Tier 3 (`≥95%`) | `fast, s=6` | **3.041 ms** | 98.6% | 99.1% | 97.9% | 97.6% | PASS |

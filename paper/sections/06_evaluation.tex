@@ -18,8 +18,8 @@ Our Aaltonen-style flattened exact \code{grid-hash} reference runs in \textbf{17
     \toprule
     \textbf{Method (Code Backend)} & \textbf{Tier} & \textbf{Config} & \textbf{M5 ms} & \textbf{T4 ms} & \textbf{Avg VT Crit} & \textbf{Avg EE Crit} & \textbf{Avg VT / EE Top-4} \\
     \midrule
-    BVH8 (\code{bvh8}) & Tier 1 Exact & \code{exact, s=1} & \textbf{5.547} & \textbf{5.915} & 100.0\% & 100.0\% & 100.0\% / 100.0\% \\
-    BVH8 (\code{bvh8}) & Tier 3 Fast & \code{amort, s=2} & \textbf{4.444} & \textbf{4.093} & 100.0\% & 98.3\% & 98.9\% / 97.9\% \\
+    BVH8 (\code{bvh8}) & Tier 1 Exact & \code{exact, s=1} & \textbf{5.547} & \textbf{5.712} & 100.0\% & 100.0\% & 100.0\% / 100.0\% \\
+    BVH8 (\code{bvh8}) & Tier 3 Fast & \code{amort, s=2} & \textbf{4.444} & \textbf{4.001} & 100.0\% & 98.3\% & 98.9\% / 97.9\% \\
     \STNCHash{} (\code{st-knn}) & Tier 2 $\ge 99.5\%$ & \code{hash s=2} & \textbf{4.154} & \textbf{4.579} & 99.9\% & \textbf{99.9\%} & \textbf{99.7--99.8\% / 99.6\%} \\
     \STNCHash{} (\code{st-knn}) & Tier 3 Fast & \code{fast, s=6} & \textbf{3.105} & \textbf{3.041} & 98.5--98.6\% & 99.1\% & 97.7--97.9\% / 97.5--97.6\% \\
     \STNCMeshlet{} (\code{meshlet-knn}) & Tier 2 $\ge 99.5\%$ & \code{s=6, high} & \textbf{3.564} & \textbf{3.619} & 99.9\% & 99.6--99.8\% & 99.7\% / 99.0--99.1\% \\

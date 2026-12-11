@@ -574,7 +574,7 @@
         <p>
           Per-primitive persistent Top-4 caches (<span class="mono">StKnn.metal</span>, <span class="mono">st_knn.cu</span>, <span class="mono">fast_collision_warp.py</span>).
           Uses Graph-JFA neighbor propagation, an amortized face-only lossy rotating hash with reservoir overflow and surface-column wide-face filing (zero edge hash: EE derives candidates from endpoint VT faces + interior midpoint/quarter probes + crowded-bucket wide scan), bidirectional reverse feedback, and a <em>K</em>&minus;1 best-first Wing Frontier.
-          A single bitflag (<span class="mono">fastBudget</span>) specializes Tier 3 with zero ABI break.
+          A single bitflag (<span class="mono">fastBudget</span>) specializes Tier 3 with zero ABI break; it keeps the default budget's best-first VT frontier (capped at <em>K</em>&minus;1 = 3 expansions) and its full VT-derived EE step, which give it Tier-2 crit on an RTX 5080 (Sec.&nbsp;4.4).
         </p>
       </div>
       <div class="card">
@@ -931,6 +931,39 @@
         <tr><td>Wing frontier, <em>K</em> = 4 expansions (saturated)</td><td>4</td><td>0.887</td><td>99.90%</td><td>99.53%</td><td>&mdash;</td></tr>
       </tbody>
     </table>
+
+    <h3>4.4 Fast-Budget Ablation (STNC-Hash <span class="mono">st-knn fast, s=6</span>, RTX 5080, 13 Scenes)</h3>
+    <table class="impl num">
+      <thead>
+        <tr>
+          <th>Tier-3 <span class="mono">fastBudget</span> variant</th>
+          <th>Sum GPU ms</th>
+          <th>Avg VT Crit</th>
+          <th>Avg EE Crit</th>
+          <th>Avg VT Top-4</th>
+          <th>Avg EE Top-4</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Before: one-pass VT frontier on the 2 nearest faces, VT-derived EE from 2 rotating slots per endpoint</td><td>0.745</td><td>98.65%</td><td>99.08%</td><td>97.83%</td><td>97.58%</td></tr>
+        <tr><td>+ best-first VT frontier (all entries)</td><td>0.773 (+3.8%)</td><td>99.93%</td><td>99.35%</td><td>99.66%</td><td>97.95%</td></tr>
+        <tr><td>+ VT-derived EE from all 4 slots per endpoint</td><td>0.720 (&minus;3.4%)</td><td>98.65%</td><td>99.42%</td><td>97.83%</td><td>98.24%</td></tr>
+        <tr><td>Both, VT frontier capped at 2 expansions</td><td>0.724</td><td>99.10%</td><td>99.44%</td><td>98.17%</td><td>98.24%</td></tr>
+        <tr class="sum"><td>Both, VT frontier capped at <em>K</em>&minus;1 = 3 expansions (current)</td><td><strong>0.736 (&minus;1.2%)</strong></td><td><strong>99.92%</strong></td><td><strong>99.65%</strong></td><td>99.60%</td><td>98.54%</td></tr>
+        <tr><td>Both, all 4 expansions</td><td>0.747 (+0.3%)</td><td>99.93%</td><td>99.64%</td><td>99.66%</td><td>98.54%</td></tr>
+        <tr><td>Default budget, <span class="mono">hash s=2</span> (unchanged)</td><td>0.888</td><td>99.95%</td><td>99.90%</td><td>99.77%</td><td>99.57%</td></tr>
+      </tbody>
+    </table>
+    <p>
+      Both changes reuse the default budget's code. Lemma&nbsp;2's argument carries over to a vertex query and the edge-adjacent faces of a triangle (the first three <span class="mono">faceAdj4</span> slots): distance to <em>v</em> is convex on the sheet, so every face farther than the nearest has a strictly closer edge-adjacent face, up to the ties Lemma&nbsp;2 allows, and once the nearest face is in the list, <em>K</em>&minus;1 = 3 best-first expansions recover the VT Top-4 in the substep it changes.
+      The previous fast frontier expanded the two nearest faces once, so a face reached only through a newly found one waited for later substeps; by Eq.&nbsp;(3) those delays turn into misses where births are frequent, as under shear: VT Crit rises from 94.6% to 100% on 32K Two-Layer Shear and from 94.7% to 99.9% on 32K Single-Layer Fold.
+      The cap follows the lemma: 2 expansions leave Avg VT Crit at 99.10% (94.7% on one scene), 3 reach 99.92%, and a 4th adds 0.01 points for 1.6% more time.
+      Taking all 4 VT slots of each endpoint into the VT-derived EE step adds 0.35 points of Avg EE Crit.
+      It also saves time on this GPU: with it the EE kernels test 24% more candidates (21% more exact distances) than with the rotating version, yet <span class="mono">st_prop_ee</span> takes 8% less time in <span class="mono">nsys</span>.
+      Without hardware counters we have not identified why, so the time effect may differ on other GPUs.
+      With both changes, <span class="mono">fast, s=6</span> passes the Tier&nbsp;2 bar (&ge;&nbsp;99.5% VT &amp; EE Crit) at 0.736&nbsp;ms against 0.888&nbsp;ms for <span class="mono">hash s=2</span> (&minus;17%).
+      Its weakest scene is 12K Irregular Sleeve (99.23% VT, 98.65% EE Crit), where <span class="mono">hash s=2</span> reaches about 99.5% on both.
+    </p>
 
     <div class="note-box">
       <strong>Reproduce in 1 Command (~10 s, Zero Dependencies):</strong><br />

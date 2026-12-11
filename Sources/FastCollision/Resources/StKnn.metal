@@ -680,41 +680,26 @@ kernel void st_prop_vt(
                 }
             }
 
-            if (kFastMode) {
-                uint s0 = top.id0;
-                uint s1 = top.id1;
-                if (s0 != INVALID_ID) {
-                    const uint4 adj0 = loadFaceAdj4(faceAdj4, s0);
-                    evalFaceCand(v, p, ring, adj0.x, faceGeo, top);
-                    evalFaceCand(v, p, ring, adj0.y, faceGeo, top);
-                    evalFaceCand(v, p, ring, adj0.z, faceGeo, top);
-                    evalFaceCand(v, p, ring, adj0.w, faceGeo, top);
-                    if (s1 != INVALID_ID) {
-                        const uint4 adj1 = loadFaceAdj4(faceAdj4, s1);
-                        evalFaceCand(v, p, ring, adj1.x, faceGeo, top);
-                        evalFaceCand(v, p, ring, adj1.y, faceGeo, top);
-                        evalFaceCand(v, p, ring, adj1.z, faceGeo, top);
-                        evalFaceCand(v, p, ring, adj1.w, faceGeo, top);
-                    }
-                }
-            } else {
-                uint expansions = uint(top.id0 != INVALID_ID) + uint(top.id1 != INVALID_ID)
-                                + uint(top.id2 != INVALID_ID) + uint(top.id3 != INVALID_ID);
-                uint4 expanded = uint4(INVALID_ID);
-                for (uint j = 0u; j < expansions; j++) {
-                    uint seed = INVALID_ID;
-                    if (top.id0 != INVALID_ID && !any(expanded == top.id0)) seed = top.id0;
-                    else if (top.id1 != INVALID_ID && !any(expanded == top.id1)) seed = top.id1;
-                    else if (top.id2 != INVALID_ID && !any(expanded == top.id2)) seed = top.id2;
-                    else if (top.id3 != INVALID_ID && !any(expanded == top.id3)) seed = top.id3;
-                    if (seed == INVALID_ID) break;
-                    expanded[j] = seed;
-                    const uint4 adjacent = loadFaceAdj4(faceAdj4, seed);
-                    evalFaceCand(v, p, ring, adjacent.x, faceGeo, top);
-                    evalFaceCand(v, p, ring, adjacent.y, faceGeo, top);
-                    evalFaceCand(v, p, ring, adjacent.z, faceGeo, top);
-                    evalFaceCand(v, p, ring, adjacent.w, faceGeo, top);
-                }
+            // Best-first frontier. The fast budget stops after K-1 = 3 expansions, which suffice on a
+            // sheet (Lemma 2, applied to faces), instead of one pass over the two nearest entries, which
+            // falls behind sliding contacts (paper Sec. 4.4).
+            uint expansions = uint(top.id0 != INVALID_ID) + uint(top.id1 != INVALID_ID)
+                            + uint(top.id2 != INVALID_ID) + uint(top.id3 != INVALID_ID);
+            if (kFastMode) expansions = min(expansions, 3u);
+            uint4 expanded = uint4(INVALID_ID);
+            for (uint j = 0u; j < expansions; j++) {
+                uint seed = INVALID_ID;
+                if (top.id0 != INVALID_ID && !any(expanded == top.id0)) seed = top.id0;
+                else if (top.id1 != INVALID_ID && !any(expanded == top.id1)) seed = top.id1;
+                else if (top.id2 != INVALID_ID && !any(expanded == top.id2)) seed = top.id2;
+                else if (top.id3 != INVALID_ID && !any(expanded == top.id3)) seed = top.id3;
+                if (seed == INVALID_ID) break;
+                expanded[j] = seed;
+                const uint4 adjacent = loadFaceAdj4(faceAdj4, seed);
+                evalFaceCand(v, p, ring, adjacent.x, faceGeo, top);
+                evalFaceCand(v, p, ring, adjacent.y, faceGeo, top);
+                evalFaceCand(v, p, ring, adjacent.z, faceGeo, top);
+                evalFaceCand(v, p, ring, adjacent.w, faceGeo, top);
             }
             top.promoteNonLocal();
 
@@ -1116,51 +1101,26 @@ kernel void st_prop_ee(
 
                 uint eeRevSlot = ((e * 2654435761u) + u.detectCount) & 3u;
                 bool sentReverse = false;
+                // VT-derived EE: every face in both endpoints' VT lists, in both budgets (paper Sec. 4.4).
                 if (vt0.x != INVALID_ID || vt1.x != INVALID_ID) {
-                    if (kFastMode) {
-                        uint v0b = (vt0[secondarySlot] != INVALID_ID) ? vt0[secondarySlot] : vt0.y;
-                        uint v1b = (vt1[secondarySlot] != INVALID_ID) ? vt1[secondarySlot] : vt1.y;
-                        uint candFaces[4] = {
-                            vt0.x,
-                            (v0b != vt0.x) ? v0b : INVALID_ID,
-                            (vt1.x != vt0.x && vt1.x != v0b) ? vt1.x : INVALID_ID,
-                            (v1b != vt0.x && v1b != v0b && v1b != vt1.x) ? v1b : INVALID_ID
-                        };
-                        for (uint i = 0u; i < 4u; i++) {
-                            uint f = candFaces[i];
-                            if (f == INVALID_ID) continue;
-                            uint feBase = f * 3u;
-                            for (uint k = 0u; k < 3u; k++) {
-                                uint fe = faceEdges[feBase + k];
-                                uint extFe = kRemap ? edgePerm[fe] : fe;
-                                if (extFe < extE) {
-                                    sentReverse = true;
-                                    atomic_store_explicit(&eeRevOut[fe * 4u + ((eeRevSlot + i + k) & 3u)], e, memory_order_relaxed);
-                                } else {
-                                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, fe, edgeGeo, edgePerm, top);
-                                }
-                            }
+                    uint candFaces[8] = { vt0.x, vt0.y, vt1.x, vt1.y, vt0.z, vt0.w, vt1.z, vt1.w };
+                    for (uint i = 0u; i < 8u; i++) {
+                        uint f = candFaces[i];
+                        if (f == INVALID_ID) continue;
+                        bool dup = false;
+                        for (uint j = 0u; j < i; j++) {
+                            if (candFaces[j] == f) { dup = true; break; }
                         }
-                    } else {
-                        uint candFaces[8] = { vt0.x, vt0.y, vt1.x, vt1.y, vt0.z, vt0.w, vt1.z, vt1.w };
-                        for (uint i = 0u; i < 8u; i++) {
-                            uint f = candFaces[i];
-                            if (f == INVALID_ID) continue;
-                            bool dup = false;
-                            for (uint j = 0u; j < i; j++) {
-                                if (candFaces[j] == f) { dup = true; break; }
-                            }
-                            if (dup) continue;
-                            uint feBase = f * 3u;
-                            for (uint k = 0u; k < 3u; k++) {
-                                uint fe = faceEdges[feBase + k];
-                                uint extFe = kRemap ? edgePerm[fe] : fe;
-                                if (extFe < extE) {
-                                    sentReverse = true;
-                                    atomic_store_explicit(&eeRevOut[fe * 4u + ((eeRevSlot + k) & 3u)], e, memory_order_relaxed);
-                                } else {
-                                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, fe, edgeGeo, edgePerm, top);
-                                }
+                        if (dup) continue;
+                        uint feBase = f * 3u;
+                        for (uint k = 0u; k < 3u; k++) {
+                            uint fe = faceEdges[feBase + k];
+                            uint extFe = kRemap ? edgePerm[fe] : fe;
+                            if (extFe < extE) {
+                                sentReverse = true;
+                                atomic_store_explicit(&eeRevOut[fe * 4u + ((eeRevSlot + k) & 3u)], e, memory_order_relaxed);
+                            } else {
+                                evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, fe, edgeGeo, edgePerm, top);
                             }
                         }
                     }

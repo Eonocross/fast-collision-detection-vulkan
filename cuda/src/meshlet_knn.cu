@@ -91,26 +91,62 @@ static_assert(sizeof(MeshletVertLocalMask) == 24, "MeshletVertLocalMask must be 
 static constexpr uint32_t MS_CAND_STRIDE4 = (FCD_ST_KNN_SLOTS == 8) ? 2u : 1u;
 
 #if FCD_ST_KNN_SLOTS == 8
+// Meshlet traversal owns one query per lane. Give each lane its own shared-memory
+// column so the slot index can vary across lanes without introducing bank conflicts.
+static constexpr uint32_t MS_TOP_COLUMNS = 128u;
+static_assert(MS_VT_SG_PER_TG * 32u <= MS_TOP_COLUMNS && MS_EE_TG_SIZE <= MS_TOP_COLUMNS &&
+              MS_REUSE_VT_TG_SIZE <= MS_TOP_COLUMNS, "every K=8 meshlet block needs one storage column per thread");
+struct MeshletTopStorage {
+    uint32_t ids[8][MS_TOP_COLUMNS];
+    float distances[8][MS_TOP_COLUMNS];
+};
+
 struct Top4 {
-    uint32_t b0, b1, b2, b3, b4, b5, b6, b7;
-    float d0, d1, d2, d3, d4, d5, d6, d7;
+    MeshletTopStorage* slots;
     float worst;
     uint32_t worstIdx;
+
+    __device__ __forceinline__ uint32_t& id(uint32_t k) { return slots->ids[k][threadIdx.x]; }
+    __device__ __forceinline__ uint32_t id(uint32_t k) const { return slots->ids[k][threadIdx.x]; }
+    __device__ __forceinline__ float& distance(uint32_t k) { return slots->distances[k][threadIdx.x]; }
+
+    __device__ __forceinline__ uint32_t rawId(uint32_t k) const {
+        const uint32_t packed = id(k);
+        return (packed != MS_INVALID_ID) ? (packed & MS_ID_MASK) : MS_INVALID_ID;
+    }
+
+    __device__ __forceinline__ uint4 packed4(uint32_t k) const {
+        return make_uint4(id(k), id(k + 1u), id(k + 2u), id(k + 3u));
+    }
+
+    __device__ __forceinline__ uint4 raw4() const {
+        return make_uint4(rawId(0u), rawId(1u), rawId(2u), rawId(3u));
+    }
 };
 
 __device__ __forceinline__ Top4 msInitTop4(float r2) {
-    return { MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID,
-             MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID,
-             r2, r2, r2, r2, r2, r2, r2, r2, r2, 0u };
+    __shared__ MeshletTopStorage storage;
+    Top4 top{&storage, r2, 0u};
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        top.id(k) = MS_INVALID_ID;
+        top.distance(k) = r2;
+    }
+    return top;
 }
 
 __device__ __forceinline__ void msUpdateWorst(Top4& t) {
-    const bool r0 = t.d1 > t.d0; const float m0 = r0 ? t.d1 : t.d0; const uint32_t i0 = r0 ? 1u : 0u;
-    const bool r1 = t.d3 > t.d2; const float m1 = r1 ? t.d3 : t.d2; const uint32_t i1 = r1 ? 3u : 2u;
-    const bool r2 = t.d5 > t.d4; const float m2 = r2 ? t.d5 : t.d4; const uint32_t i2 = r2 ? 5u : 4u;
-    const bool r3 = t.d7 > t.d6; const float m3 = r3 ? t.d7 : t.d6; const uint32_t i3 = r3 ? 7u : 6u;
-    const bool r01 = m1 > m0; const float m01 = r01 ? m1 : m0; const uint32_t i01 = r01 ? i1 : i0;
-    const bool r23 = m3 > m2; const float m23 = r23 ? m3 : m2; const uint32_t i23 = r23 ? i3 : i2;
+    // The pairwise comparisons preserve the slot chosen on ties and unordered distances.
+    const bool r0 = t.distance(1u) > t.distance(0u);
+    const bool r1 = t.distance(3u) > t.distance(2u);
+    const bool r2 = t.distance(5u) > t.distance(4u);
+    const bool r3 = t.distance(7u) > t.distance(6u);
+    const float m0 = r0 ? t.distance(1u) : t.distance(0u), m1 = r1 ? t.distance(3u) : t.distance(2u);
+    const float m2 = r2 ? t.distance(5u) : t.distance(4u), m3 = r3 ? t.distance(7u) : t.distance(6u);
+    const uint32_t i0 = r0 ? 1u : 0u, i1 = r1 ? 3u : 2u, i2 = r2 ? 5u : 4u, i3 = r3 ? 7u : 6u;
+    const bool r01 = m1 > m0, r23 = m3 > m2;
+    const float m01 = r01 ? m1 : m0, m23 = r23 ? m3 : m2;
+    const uint32_t i01 = r01 ? i1 : i0, i23 = r23 ? i3 : i2;
     const bool rAll = m23 > m01;
     t.worst = rAll ? m23 : m01;
     t.worstIdx = rAll ? i23 : i01;
@@ -121,80 +157,66 @@ __device__ __forceinline__ uint32_t msLane4(uint4 v, uint32_t k) {
 }
 
 __device__ __forceinline__ bool msTop4Contains(const Top4& t, uint32_t rawId) {
-    return rawId == (t.b0 & MS_ID_MASK) || rawId == (t.b1 & MS_ID_MASK) ||
-           rawId == (t.b2 & MS_ID_MASK) || rawId == (t.b3 & MS_ID_MASK) ||
-           rawId == (t.b4 & MS_ID_MASK) || rawId == (t.b5 & MS_ID_MASK) ||
-           rawId == (t.b6 & MS_ID_MASK) || rawId == (t.b7 & MS_ID_MASK);
+    bool found = false;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) found |= rawId == (t.id(k) & MS_ID_MASK);
+    return found;
 }
 
 __device__ __forceinline__ void msTop4Insert(Top4& t, uint32_t packedId, float d2) {
-    const uint32_t w = t.worstIdx;
-    if      (w == 0u) { t.b0 = packedId; t.d0 = d2; }
-    else if (w == 1u) { t.b1 = packedId; t.d1 = d2; }
-    else if (w == 2u) { t.b2 = packedId; t.d2 = d2; }
-    else if (w == 3u) { t.b3 = packedId; t.d3 = d2; }
-    else if (w == 4u) { t.b4 = packedId; t.d4 = d2; }
-    else if (w == 5u) { t.b5 = packedId; t.d5 = d2; }
-    else if (w == 6u) { t.b6 = packedId; t.d6 = d2; }
-    else              { t.b7 = packedId; t.d7 = d2; }
+    t.id(t.worstIdx) = packedId;
+    t.distance(t.worstIdx) = d2;
     msUpdateWorst(t);
 }
 
-__device__ __forceinline__ void msTop4PromoteBest(Top4& t) {
-    if (t.b1 != MS_INVALID_ID && t.d1 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b1; t.d0 = t.d1; t.b1 = tb; t.d1 = td; }
-    if (t.b2 != MS_INVALID_ID && t.d2 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b2; t.d0 = t.d2; t.b2 = tb; t.d2 = td; }
-    if (t.b3 != MS_INVALID_ID && t.d3 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b3; t.d0 = t.d3; t.b3 = tb; t.d3 = td; }
-    if (t.b4 != MS_INVALID_ID && t.d4 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b4; t.d0 = t.d4; t.b4 = tb; t.d4 = td; }
-    if (t.b5 != MS_INVALID_ID && t.d5 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b5; t.d0 = t.d5; t.b5 = tb; t.d5 = td; }
-    if (t.b6 != MS_INVALID_ID && t.d6 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b6; t.d0 = t.d6; t.b6 = tb; t.d6 = td; }
-    if (t.b7 != MS_INVALID_ID && t.d7 < t.d0) { uint32_t tb = t.b0; float td = t.d0; t.b0 = t.b7; t.d0 = t.d7; t.b7 = tb; t.d7 = td; }
+template <uint32_t N>
+__device__ __forceinline__ void msPromoteSlots(Top4& t) {
+    #pragma unroll 1
+    for (uint32_t i = 0u; i < N; ++i) {
+        uint32_t id = t.id(i);
+        float d2 = t.distance(i);
+        #pragma unroll 1
+        for (uint32_t j = i + 1u; j < 8u; ++j) {
+            const float otherD2 = t.distance(j);
+            const uint32_t otherId = t.id(j);
+            if (otherId != MS_INVALID_ID && otherD2 < d2) {
+                t.id(j) = id;
+                t.distance(j) = d2;
+                id = otherId;
+                d2 = otherD2;
+            }
+        }
+        t.id(i) = id;
+        t.distance(i) = d2;
+    }
     msUpdateWorst(t);
 }
 
-__device__ __forceinline__ void msTop4PromoteTop2(Top4& t) {
-    msTop4PromoteBest(t);
-    if (t.b2 != MS_INVALID_ID && t.d2 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b2; t.d1 = t.d2; t.b2 = tb; t.d2 = td; }
-    if (t.b3 != MS_INVALID_ID && t.d3 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b3; t.d1 = t.d3; t.b3 = tb; t.d3 = td; }
-    if (t.b4 != MS_INVALID_ID && t.d4 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b4; t.d1 = t.d4; t.b4 = tb; t.d4 = td; }
-    if (t.b5 != MS_INVALID_ID && t.d5 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b5; t.d1 = t.d5; t.b5 = tb; t.d5 = td; }
-    if (t.b6 != MS_INVALID_ID && t.d6 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b6; t.d1 = t.d6; t.b6 = tb; t.d6 = td; }
-    if (t.b7 != MS_INVALID_ID && t.d7 < t.d1) { uint32_t tb = t.b1; float td = t.d1; t.b1 = t.b7; t.d1 = t.d7; t.b7 = tb; t.d7 = td; }
-    msUpdateWorst(t);
-}
-
-__device__ __forceinline__ void msTop4PromoteTop4(Top4& t) {
-    msTop4PromoteTop2(t);
-    if (t.b3 != MS_INVALID_ID && t.d3 < t.d2) { uint32_t tb = t.b2; float td = t.d2; t.b2 = t.b3; t.d2 = t.d3; t.b3 = tb; t.d3 = td; }
-    if (t.b4 != MS_INVALID_ID && t.d4 < t.d2) { uint32_t tb = t.b2; float td = t.d2; t.b2 = t.b4; t.d2 = t.d4; t.b4 = tb; t.d4 = td; }
-    if (t.b5 != MS_INVALID_ID && t.d5 < t.d2) { uint32_t tb = t.b2; float td = t.d2; t.b2 = t.b5; t.d2 = t.d5; t.b5 = tb; t.d5 = td; }
-    if (t.b6 != MS_INVALID_ID && t.d6 < t.d2) { uint32_t tb = t.b2; float td = t.d2; t.b2 = t.b6; t.d2 = t.d6; t.b6 = tb; t.d6 = td; }
-    if (t.b7 != MS_INVALID_ID && t.d7 < t.d2) { uint32_t tb = t.b2; float td = t.d2; t.b2 = t.b7; t.d2 = t.d7; t.b7 = tb; t.d7 = td; }
-    if (t.b4 != MS_INVALID_ID && t.d4 < t.d3) { uint32_t tb = t.b3; float td = t.d3; t.b3 = t.b4; t.d3 = t.d4; t.b4 = tb; t.d4 = td; }
-    if (t.b5 != MS_INVALID_ID && t.d5 < t.d3) { uint32_t tb = t.b3; float td = t.d3; t.b3 = t.b5; t.d3 = t.d5; t.b5 = tb; t.d5 = td; }
-    if (t.b6 != MS_INVALID_ID && t.d6 < t.d3) { uint32_t tb = t.b3; float td = t.d3; t.b3 = t.b6; t.d3 = t.d6; t.b6 = tb; t.d6 = td; }
-    if (t.b7 != MS_INVALID_ID && t.d7 < t.d3) { uint32_t tb = t.b3; float td = t.d3; t.b3 = t.b7; t.d3 = t.d7; t.b7 = tb; t.d7 = td; }
-    msUpdateWorst(t);
-}
+__device__ __forceinline__ void msTop4PromoteBest(Top4& t) { msPromoteSlots<1>(t); }
+__device__ __forceinline__ void msTop4PromoteTop2(Top4& t) { msPromoteSlots<2>(t); }
+__device__ __forceinline__ void msTop4PromoteTop4(Top4& t) { msPromoteSlots<4>(t); }
 
 __device__ __forceinline__ void msPromoteDiverseSlot0(Top4& t, float r2) {
     msTop4PromoteTop4(t);
-    if (t.b0 != MS_INVALID_ID && (t.b0 & MS_LOCAL_BIT) != 0u) {
-        uint32_t bestNl = 0u;
-        float bestD = r2;
-        if (t.b1 != MS_INVALID_ID && (t.b1 & MS_LOCAL_BIT) == 0u && t.d1 < bestD) { bestNl = 1u; bestD = t.d1; }
-        if (t.b2 != MS_INVALID_ID && (t.b2 & MS_LOCAL_BIT) == 0u && t.d2 < bestD) { bestNl = 2u; bestD = t.d2; }
-        if (t.b3 != MS_INVALID_ID && (t.b3 & MS_LOCAL_BIT) == 0u && t.d3 < bestD) { bestNl = 3u; bestD = t.d3; }
-        if (t.b4 != MS_INVALID_ID && (t.b4 & MS_LOCAL_BIT) == 0u && t.d4 < bestD) { bestNl = 4u; bestD = t.d4; }
-        if (t.b5 != MS_INVALID_ID && (t.b5 & MS_LOCAL_BIT) == 0u && t.d5 < bestD) { bestNl = 5u; bestD = t.d5; }
-        if (t.b6 != MS_INVALID_ID && (t.b6 & MS_LOCAL_BIT) == 0u && t.d6 < bestD) { bestNl = 6u; bestD = t.d6; }
-        if (t.b7 != MS_INVALID_ID && (t.b7 & MS_LOCAL_BIT) == 0u && t.d7 < bestD) { bestNl = 7u; bestD = t.d7; }
-        if      (bestNl == 1u) { uint32_t tb = t.b0; t.b0 = t.b1; t.b1 = tb; float td = t.d0; t.d0 = t.d1; t.d1 = td; }
-        else if (bestNl == 2u) { uint32_t tb = t.b0; t.b0 = t.b2; t.b2 = tb; float td = t.d0; t.d0 = t.d2; t.d2 = td; }
-        else if (bestNl == 3u) { uint32_t tb = t.b0; t.b0 = t.b3; t.b3 = tb; float td = t.d0; t.d0 = t.d3; t.d3 = td; }
-        else if (bestNl == 4u) { uint32_t tb = t.b0; t.b0 = t.b4; t.b4 = tb; float td = t.d0; t.d0 = t.d4; t.d4 = td; }
-        else if (bestNl == 5u) { uint32_t tb = t.b0; t.b0 = t.b5; t.b5 = tb; float td = t.d0; t.d0 = t.d5; t.d5 = td; }
-        else if (bestNl == 6u) { uint32_t tb = t.b0; t.b0 = t.b6; t.b6 = tb; float td = t.d0; t.d0 = t.d6; t.d6 = td; }
-        else if (bestNl == 7u) { uint32_t tb = t.b0; t.b0 = t.b7; t.b7 = tb; float td = t.d0; t.d0 = t.d7; t.d7 = td; }
+    const uint32_t first = t.id(0u);
+    if (first == MS_INVALID_ID || (first & MS_LOCAL_BIT) == 0u) return;
+
+    uint32_t best = 0u;
+    float bestD2 = r2;
+    for (uint32_t k = 1u; k < 8u; ++k) {
+        const uint32_t id = t.id(k);
+        const float d2 = t.distance(k);
+        if (id != MS_INVALID_ID && (id & MS_LOCAL_BIT) == 0u && d2 < bestD2) {
+            best = k;
+            bestD2 = d2;
+        }
+    }
+    if (best != 0u) {
+        t.id(0u) = t.id(best);
+        t.id(best) = first;
+        const float firstD2 = t.distance(0u);
+        t.distance(0u) = bestD2;
+        t.distance(best) = firstD2;
     }
 }
 
@@ -726,6 +748,24 @@ __device__ __forceinline__ __half msHalfPointBoxDistSq(
 #endif
 }
 
+#if FCD_ST_KNN_SLOTS == 8
+struct MsWarpBounds {
+    uint32_t x, y, z;
+};
+
+__device__ __forceinline__ __half msWarpBoxDistSq(
+    const MeshletBox32& box, uint32_t lane, const volatile MsWarpBounds& bounds
+) {
+    const uint32_t x = bounds.x, y = bounds.y, z = bounds.z;
+    return msHalfPointBoxDistSq(
+        __ldg(&box.minX[lane]), __ldg(&box.minY[lane]), __ldg(&box.minZ[lane]),
+        __ldg(&box.maxX[lane]), __ldg(&box.maxY[lane]), __ldg(&box.maxZ[lane]),
+        __ushort_as_half(x), __ushort_as_half(y), __ushort_as_half(z),
+        __ushort_as_half(x >> 16u), __ushort_as_half(y >> 16u), __ushort_as_half(z >> 16u)
+    );
+}
+#endif
+
 __device__ __forceinline__ void msTestMeshletVt(
     uint32_t m,
     __half mLoX, __half mLoY, __half mLoZ, __half mHiX, __half mHiY, __half mHiZ,
@@ -768,10 +808,18 @@ __device__ __forceinline__ void msTestMeshletVt(
             if (isLoc0)      { passMask &= ~myLoc.inc0; passMask &= ~(myLoc.ring0 & ~creaseMask); }
             else if (isLoc1) { passMask &= ~myLoc.inc1; passMask &= ~(myLoc.ring1 & ~creaseMask); }
         }
+#if FCD_ST_KNN_SLOTS == 8
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t id = top.id(k);
+            if ((id ^ fBaseSlot) < 32u) passMask &= ~(1u << (id & 31u));
+        }
+#else
         if ((top.b0 ^ fBaseSlot) < 32u) passMask &= ~(1u << (top.b0 & 31u));
         if ((top.b1 ^ fBaseSlot) < 32u) passMask &= ~(1u << (top.b1 & 31u));
         if ((top.b2 ^ fBaseSlot) < 32u) passMask &= ~(1u << (top.b2 & 31u));
         if ((top.b3 ^ fBaseSlot) < 32u) passMask &= ~(1u << (top.b3 & 31u));
+#endif
     }
     if (!__any_sync(0xFFFFFFFFu, passMask != 0u)) return;
 
@@ -802,8 +850,12 @@ __device__ __forceinline__ void msTestMeshletVt(
 __device__ __forceinline__ void msFlushCandList(
     const uint32_t* sCand, uint32_t head, uint32_t tail,
     bool active, bool isVirt, uint32_t myU0, uint32_t myU1, float3 myP,
+#if FCD_ST_KNN_SLOTS == 8
+    const MeshletVertLocalMask* __restrict__ masks, uint32_t query,
+#else
     __half myLoX, __half myLoY, __half myLoZ, __half myHiX, __half myHiY, __half myHiZ,
     const MeshletVertLocalMask& myLoc, __half creaseH,
+#endif
     const MeshletBox32* __restrict__ meshletBoxes32,
     const MeshletTriBox4* __restrict__ triBoxes,
     const uint4* __restrict__ meshletFaceReordVerts,
@@ -811,6 +863,13 @@ __device__ __forceinline__ void msFlushCandList(
     const MeshletDirectNeighbors* __restrict__ reordVertAdj8,
     Top4& top, __half& worstD2H
 ) {
+#if FCD_ST_KNN_SLOTS == 8
+    const float3 safeP = active ? myP : make_float3(0.0f, 0.0f, 0.0f);
+    const __half myLoX = __float2half_rd(safeP.x), myLoY = __float2half_rd(safeP.y), myLoZ = __float2half_rd(safeP.z);
+    const __half myHiX = __float2half_ru(safeP.x), myHiY = __float2half_ru(safeP.y), myHiZ = __float2half_ru(safeP.z);
+    const MeshletVertLocalMask myLoc = masks[query];
+    const __half creaseH = __float2half_ru(MS_CREASE_R2 * 1.005f + 1.0e-6f);
+#endif
     for (uint32_t pass = 0u; pass < 2u; ++pass) {
         const uint32_t lo = (pass == 0u) ? 0u : tail;
         const uint32_t hi = (pass == 0u) ? head : MS_CAND_CAP;
@@ -850,19 +909,10 @@ __device__ __forceinline__ void msEmitVtTop4(
     uint4 hi = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
     uint32_t cnt = 0u;
     if (doEmit) {
-        const uint32_t ids[8] = {
-            (top.b0 != MS_INVALID_ID) ? (top.b0 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b1 != MS_INVALID_ID) ? (top.b1 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b2 != MS_INVALID_ID) ? (top.b2 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b3 != MS_INVALID_ID) ? (top.b3 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b4 != MS_INVALID_ID) ? (top.b4 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b5 != MS_INVALID_ID) ? (top.b5 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b6 != MS_INVALID_ID) ? (top.b6 & MS_ID_MASK) : MS_INVALID_ID,
-            (top.b7 != MS_INVALID_ID) ? (top.b7 & MS_ID_MASK) : MS_INVALID_ID
-        };
         #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t f = (ids[k] < maxSlot) ? __ldg(meshletFaceReordVerts + ids[k]).w : MS_INVALID_ID;
+            const uint32_t id = top.rawId(k);
+            const uint32_t f = (id < maxSlot) ? __ldg(meshletFaceReordVerts + id).w : MS_INVALID_ID;
             if (f < faceCount) {
                 if      (cnt == 0u) lo.x = f;
                 else if (cnt == 1u) lo.y = f;
@@ -903,7 +953,11 @@ __device__ __forceinline__ void msEmitVtTop4(
 // Kernel 3: Cooperative SuperBox32 + MeshletBox32 + TriBox4 Discovery VT
 // ============================================================================
 template<bool HAS_VIRTUAL>
+#if FCD_ST_KNN_SLOTS == 8
+__global__ void __launch_bounds__(128, 6) ms_query_vt_kernel(
+#else
 __global__ void ms_query_vt_kernel(
+#endif
     MeshletParams u,
     const float4* __restrict__ pos4,
     const uint2* __restrict__ clusterSpan,
@@ -966,14 +1020,27 @@ __global__ void ms_query_vt_kernel(
         return;
     }
 
+#if FCD_ST_KNN_SLOTS != 8
     const float3 safeP = active ? myP : make_float3(0.0f, 0.0f, 0.0f);
     const __half myLoX = __float2half_rd(safeP.x), myLoY = __float2half_rd(safeP.y), myLoZ = __float2half_rd(safeP.z);
     const __half myHiX = __float2half_ru(safeP.x), myHiY = __float2half_ru(safeP.y), myHiZ = __float2half_ru(safeP.z);
     const MeshletVertLocalMask myLoc = vertLocalMask[myRv];
+#endif
     const float3 qLo = msWarpMinFloat3(active ? myP : make_float3(3.402823466e+38f, 3.402823466e+38f, 3.402823466e+38f));
     const float3 qHi = msWarpMaxFloat3(active ? myP : make_float3(-3.402823466e+38f, -3.402823466e+38f, -3.402823466e+38f));
+#if FCD_ST_KNN_SLOTS == 8
+    // The warp shares these bounds. Keep the packed values in shared memory between box tests.
+    __shared__ volatile MsWarpBounds qBounds[MS_VT_SG_PER_TG];
+    if (lane == 0u) {
+        qBounds[sgId].x = __half_as_ushort(__float2half_rd(qLo.x)) | (uint32_t(__half_as_ushort(__float2half_ru(qHi.x))) << 16u);
+        qBounds[sgId].y = __half_as_ushort(__float2half_rd(qLo.y)) | (uint32_t(__half_as_ushort(__float2half_ru(qHi.y))) << 16u);
+        qBounds[sgId].z = __half_as_ushort(__float2half_rd(qLo.z)) | (uint32_t(__half_as_ushort(__float2half_ru(qHi.z))) << 16u);
+    }
+    __syncwarp();
+#else
     const __half qLoX = __float2half_rd(qLo.x), qLoY = __float2half_rd(qLo.y), qLoZ = __float2half_rd(qLo.z);
     const __half qHiX = __float2half_ru(qHi.x), qHiY = __float2half_ru(qHi.y), qHiZ = __float2half_ru(qHi.z);
+#endif
 
     const float r2 = u.queryRadiusSq;
     const uint32_t maxSlot = u.meshletCount * 32u;
@@ -1010,7 +1077,11 @@ __global__ void ms_query_vt_kernel(
         }
         if (active) {
             msTop4PromoteTop2(top);
+#if FCD_ST_KNN_SLOTS == 8
+            const uint32_t s0 = top.id(0u), s1 = top.id(1u);
+#else
             const uint32_t s0 = top.b0, s1 = top.b1;
+#endif
             if (s0 < maxSlot) {
                 const uint4 fa = __ldg(faceAdj4 + s0);
                 for (uint32_t k = 0u; k < 3u; ++k) {
@@ -1029,7 +1100,9 @@ __global__ void ms_query_vt_kernel(
     }
 
     __half worstD2H = __float2half_ru(top.worst * 1.005f + 1.0e-6f);
+#if FCD_ST_KNN_SLOTS != 8
     const __half creaseH = __float2half_ru(MS_CREASE_R2 * 1.005f + 1.0e-6f);
+#endif
 
     uint32_t head = 0u, tail = MS_CAND_CAP;
     __half sgMaxWorstH = __float2half_ru(msWarpMaxNonNeg(active ? top.worst : 0.0f) * 1.005f + 1.0e-6f);
@@ -1042,11 +1115,15 @@ __global__ void ms_query_vt_kernel(
         bool sHit = false;
         if (s < numBlk) {
             const MeshletBox32* sbPtr = superBoxes + sb;
+#if FCD_ST_KNN_SLOTS == 8
+            const __half d2 = msWarpBoxDistSq(*sbPtr, lane, qBounds[sgId]);
+#else
             const __half d2 = msHalfPointBoxDistSq(
                 __ldg(&sbPtr->minX[lane]), __ldg(&sbPtr->minY[lane]), __ldg(&sbPtr->minZ[lane]),
                 __ldg(&sbPtr->maxX[lane]), __ldg(&sbPtr->maxY[lane]), __ldg(&sbPtr->maxZ[lane]),
                 qLoX, qLoY, qLoZ, qHiX, qHiY, qHiZ
             );
+#endif
             sHit = __hle(d2, sgMaxWorstH);
         }
         uint32_t sMask = __ballot_sync(0xFFFFFFFFu, sHit);
@@ -1057,11 +1134,15 @@ __global__ void ms_query_vt_kernel(
             bool hitZero = false, hitFar = false;
             if (m < u.meshletCount) {
                 const MeshletBox32* mb = meshletBoxes32 + blk;
+#if FCD_ST_KNN_SLOTS == 8
+                const __half cd2 = msWarpBoxDistSq(*mb, lane, qBounds[sgId]);
+#else
                 const __half cd2 = msHalfPointBoxDistSq(
                     __ldg(&mb->minX[lane]), __ldg(&mb->minY[lane]), __ldg(&mb->minZ[lane]),
                     __ldg(&mb->maxX[lane]), __ldg(&mb->maxY[lane]), __ldg(&mb->maxZ[lane]),
                     qLoX, qLoY, qLoZ, qHiX, qHiY, qHiZ
                 );
+#endif
                 const __half zeroH = __float2half_rn(0.0f);
                 hitZero = __heq(cd2, zeroH);
                 hitFar  = __hgt(cd2, zeroH) && __hle(cd2, sgMaxWorstH);
@@ -1075,7 +1156,11 @@ __global__ void ms_query_vt_kernel(
                     __syncwarp();
                     msFlushCandList(
                         sWork[sgId], head, tail, active, isVirt, myU0, myU1, myP,
+#if FCD_ST_KNN_SLOTS == 8
+                        vertLocalMask, myRv,
+#else
                         myLoX, myLoY, myLoZ, myHiX, myHiY, myHiZ, myLoc, creaseH,
+#endif
                         meshletBoxes32, triBoxes, meshletFaceReordVerts, pos4, reordVertAdj8, top, worstD2H
                     );
                     __syncwarp();
@@ -1097,7 +1182,11 @@ __global__ void ms_query_vt_kernel(
         __syncwarp();
         msFlushCandList(
             sWork[sgId], head, tail, active, isVirt, myU0, myU1, myP,
+#if FCD_ST_KNN_SLOTS == 8
+            vertLocalMask, myRv,
+#else
             myLoX, myLoY, myLoZ, myHiX, myHiY, myHiZ, myLoc, creaseH,
+#endif
             meshletBoxes32, triBoxes, meshletFaceReordVerts, pos4, reordVertAdj8, top, worstD2H
         );
     }
@@ -1105,21 +1194,19 @@ __global__ void ms_query_vt_kernel(
     uint32_t origV = 0u;
     if (active) {
 #if FCD_ST_KNN_SLOTS == 8
-        if (top.d0 < MS_CREASE_R2 || top.d1 < MS_CREASE_R2 || top.d2 < MS_CREASE_R2 || top.d3 < MS_CREASE_R2 ||
-            top.d4 < MS_CREASE_R2 || top.d5 < MS_CREASE_R2 || top.d6 < MS_CREASE_R2 || top.d7 < MS_CREASE_R2) {
+        bool needTag = false;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) needTag |= top.distance(k) < MS_CREASE_R2;
+        if (needTag) {
             const MeshletDirectNeighbors adj0 = msLoadAdj8(reordVertAdj8, myU0);
-            msTagLocalSlot(top.b0, top.d0, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b1, top.d1, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b2, top.d2, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b3, top.d3, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b4, top.d4, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b5, top.d5, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b6, top.d6, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
-            msTagLocalSlot(top.b7, top.d7, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                msTagLocalSlot(top.id(k), top.distance(k), maxSlot, isVirt, myU1, adj0,
+                               meshletFaceReordVerts, reordVertAdj8);
+            }
         }
         msPromoteDiverseSlot0(top, r2);
-        vtTop4Out[myRv * 2u] = make_uint4(top.b0, top.b1, top.b2, top.b3);
-        vtTop4Out[myRv * 2u + 1u] = make_uint4(top.b4, top.b5, top.b6, top.b7);
+        vtTop4Out[myRv * 2u] = top.packed4(0u);
+        vtTop4Out[myRv * 2u + 1u] = top.packed4(4u);
 #else
         if (top.d0 < MS_CREASE_R2 || top.d1 < MS_CREASE_R2 || top.d2 < MS_CREASE_R2 || top.d3 < MS_CREASE_R2) {
             const MeshletDirectNeighbors adj0 = msLoadAdj8(reordVertAdj8, myU0);
@@ -1292,12 +1379,16 @@ __global__ void ms_reuse_vt_kernel(
 #else
             msTop4PromoteBest(top);
 #endif
+#if FCD_ST_KNN_SLOTS == 8
+            const uint4 surv = top.raw4();
+#else
             const uint4 surv = make_uint4(
                 (top.b0 != MS_INVALID_ID) ? (top.b0 & MS_ID_MASK) : MS_INVALID_ID,
                 (top.b1 != MS_INVALID_ID) ? (top.b1 & MS_ID_MASK) : MS_INVALID_ID,
                 (top.b2 != MS_INVALID_ID) ? (top.b2 & MS_ID_MASK) : MS_INVALID_ID,
                 (top.b3 != MS_INVALID_ID) ? (top.b3 & MS_ID_MASK) : MS_INVALID_ID
             );
+#endif
             for (uint32_t j = 0u; j < 4u && top.worst > 0.0f; ++j) {
                 const uint32_t s = msLane4(surv, j);
                 if (s >= maxSlot) continue;
@@ -1312,9 +1403,11 @@ __global__ void ms_reuse_vt_kernel(
             }
 
             msPromoteDiverseSlot0(top, u.queryRadiusSq);
-            vtTop4Out[rv * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #if FCD_ST_KNN_SLOTS == 8
-            vtTop4Out[rv * 2u + 1u] = make_uint4(top.b4, top.b5, top.b6, top.b7);
+            vtTop4Out[rv * 2u] = top.packed4(0u);
+            vtTop4Out[rv * 2u + 1u] = top.packed4(4u);
+#else
+            vtTop4Out[rv * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #endif
             if (!isVirt) { origV = __ldg(reordToOrigV + rv); doEmit = true; }
         }
@@ -1551,12 +1644,16 @@ __device__ __forceinline__ void msExpandEdgeWings(
     const MeshletDirectNeighbors* __restrict__ reordVertAdj8,
     uint32_t* __restrict__ eeRevOut, Top4& top
 ) {
+#if FCD_ST_KNN_SLOTS == 8
+    const uint4 pids = top.raw4();
+#else
     const uint4 pids = make_uint4(
         (top.b0 != MS_INVALID_ID) ? (top.b0 & MS_ID_MASK) : MS_INVALID_ID,
         (top.b1 != MS_INVALID_ID) ? (top.b1 & MS_ID_MASK) : MS_INVALID_ID,
         (top.b2 != MS_INVALID_ID) ? (top.b2 & MS_ID_MASK) : MS_INVALID_ID,
         (top.b3 != MS_INVALID_ID) ? (top.b3 & MS_ID_MASK) : MS_INVALID_ID
     );
+#endif
     if (wingLim == 2u) {
         const uint32_t rot = 1u + (stepIdx % 3u);
         const uint32_t p0 = pids.x;
@@ -1604,11 +1701,11 @@ __device__ __forceinline__ void msEmitEeTop4(
     uint4 hi = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
     uint32_t cnt = 0u;
     if (doEmit) {
-        const uint32_t ids[8] = { top.b0, top.b1, top.b2, top.b3, top.b4, top.b5, top.b6, top.b7 };
         #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
-            if (ids[k] != MS_INVALID_ID) {
-                const uint32_t o = __ldg(reordEdgeInfo + (ids[k] & MS_ID_MASK)).z;
+            const uint32_t id = top.rawId(k);
+            if (id != MS_INVALID_ID) {
+                const uint32_t o = __ldg(reordEdgeInfo + id).z;
                 if (EE_BOTH_SIDES || o > origE) {
                     if      (cnt == 0u) lo.x = o;
                     else if (cnt == 1u) lo.y = o;
@@ -1770,9 +1867,11 @@ __global__ void MS_EE_LB ms_query_ee_kernel(
                                   qe, u.edgeCount, u.vertexCount, reordEdgeAdj4, reordEdgeAdjExtra4,
                                   reordEdgeInfo, pos4, reordVertAdj8, HIGH_RECALL ? eeRevOut : nullptr, top);
                 msTop4PromoteBest(top);
-                eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #if FCD_ST_KNN_SLOTS == 8
-                eeTop4Out[re * 2u + 1u] = make_uint4(top.b4, top.b5, top.b6, top.b7);
+                eeTop4Out[re * 2u] = top.packed4(0u);
+                eeTop4Out[re * 2u + 1u] = top.packed4(4u);
+#else
+                eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #endif
                 doEmit = true;
             }
@@ -1936,11 +2035,19 @@ __global__ void MS_EE_LB ms_reuse_ee_kernel(
                                     reordEdgeAdj4, reordEdgeAdjExtra4, eeTop4In, reordEdgeInfo, pos4, reordVertAdj8, top);
 
                 msTop4PromoteTop2(top);
+#if FCD_ST_KNN_SLOTS == 8
+                if (simdN1 < u.edgeCount && (vCnt > 0u || top.worst == r2 || top.distance(0u) < 0.72f * r2)) {
+#else
                 if (simdN1 < u.edgeCount && (vCnt > 0u || top.worst == r2 || top.d0 < 0.72f * r2)) {
+#endif
                     msTestEeCand(qe, simdN1, u.edgeCount, u.vertexCount, 0.0f, 0u, false,
                                  reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
                 }
+#if FCD_ST_KNN_SLOTS == 8
+                if (HIGH_RECALL ? (top.id(0u) != MS_INVALID_ID) : (vCnt > 0u || top.distance(0u) < 0.72f * r2)) {
+#else
                 if (HIGH_RECALL ? (top.b0 != MS_INVALID_ID) : (vCnt > 0u || top.d0 < 0.72f * r2)) {
+#endif
                     msExpandEdgeWings((vCnt > 0u) ? 4u : 2u, curStep, HIGH_RECALL ? r2 : 0.0f, revSlot,
                                       false, HIGH_RECALL && evenStep, false,
                                       qe, u.edgeCount, u.vertexCount, reordEdgeAdj4, reordEdgeAdjExtra4,
@@ -1948,9 +2055,11 @@ __global__ void MS_EE_LB ms_reuse_ee_kernel(
                 }
 
                 msTop4PromoteBest(top);
-                eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #if FCD_ST_KNN_SLOTS == 8
-                eeTop4Out[re * 2u + 1u] = make_uint4(top.b4, top.b5, top.b6, top.b7);
+                eeTop4Out[re * 2u] = top.packed4(0u);
+                eeTop4Out[re * 2u + 1u] = top.packed4(4u);
+#else
+                eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(top.b0, top.b1, top.b2, top.b3);
 #endif
                 doEmit = true;
             }

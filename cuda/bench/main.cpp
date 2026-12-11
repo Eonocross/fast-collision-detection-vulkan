@@ -250,11 +250,8 @@ int main(int argc, char** argv) {
 
         for (size_t aIdx = 0; aIdx < algoSpecs.size(); ++aIdx) {
             const auto& spec = algoSpecs[aIdx];
-            const uint32_t kPerQuery = (spec.backend == FCD_BACKEND_BVH8)
-                ? std::min<uint32_t>(16u, std::max<uint32_t>(4u, 4u * spec.bvhStride))
-                : 4u;
-            const uint32_t maxVt = external ? 0u : std::max<uint32_t>(64u, mesh.vertexCount * kPerQuery);
-            const uint32_t maxEe = external ? 0u : std::max<uint32_t>(64u, mesh.edgeCount * kPerQuery);
+            uint32_t maxVt = 0u;
+            uint32_t maxEe = 0u;
             FcdDetector* det = nullptr;
             if (!external) {
                 FcdConfig cfg{};
@@ -262,13 +259,14 @@ int main(int argc, char** argv) {
                 cfg.hash_stride = spec.hashStride;
                 cfg.bvh_stride = spec.bvhStride;
                 cfg.meshlet_high_recall = spec.meshletHighRecall;
-                cfg.max_vt_pairs = maxVt;
-                cfg.max_ee_pairs = maxEe;
+                cfg.max_vt_pairs = 0u;
+                cfg.max_ee_pairs = 0u;
                 det = fcd_create(sc.restPos.data(), vCount, sc.faces.data(), fCount, &cfg);
                 if (!det) {
                     std::fprintf(stderr, "ERROR: fcd_create failed for %s\n", spec.label.c_str());
                     return 3;
                 }
+                fcd_get_pair_capacity(det, &maxVt, &maxEe);
                 if (spec.fastBudget) {
                     fcd_set_fast_budget(det, 1);
                 }

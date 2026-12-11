@@ -585,106 +585,161 @@ __device__ __forceinline__ void mergeWarpEeTop(StEeTop& top, float r2) {
 
 template <bool kMasked>
 struct StNearest {
-    uint32_t ids[CAND_STRIDE];
-    float distances[CAND_STRIDE];
+    uint32_t id0, id1, id2, id3, id4, id5, id6, id7;
+    float d0, d1, d2, d3, d4, d5, d6, d7;
 
     __device__ __forceinline__ void init(float r2) {
-        #pragma unroll
-        for (uint32_t k = 0u; k < CAND_STRIDE; ++k) {
-            ids[k] = INVALID_ID;
-            distances[k] = r2;
-        }
+        id0 = INVALID_ID; id1 = INVALID_ID; id2 = INVALID_ID; id3 = INVALID_ID;
+        id4 = INVALID_ID; id5 = INVALID_ID; id6 = INVALID_ID; id7 = INVALID_ID;
+        d0 = r2; d1 = r2; d2 = r2; d3 = r2;
+        d4 = r2; d5 = r2; d6 = r2; d7 = r2;
     }
 
-    __device__ __forceinline__ float worstDist() const { return distances[CAND_STRIDE - 1u]; }
-    __device__ __forceinline__ uint32_t slotId(uint32_t k) const { return ids[k]; }
-    __device__ __forceinline__ uint32_t slotPacked(uint32_t k) const { return ids[k]; }
+    __device__ __forceinline__ float worstDist() const { return d7; }
+
+    __device__ __forceinline__ uint32_t slotPacked(uint32_t k) const {
+        return (k < 4u)
+            ? ((k == 0u) ? id0 : ((k == 1u) ? id1 : ((k == 2u) ? id2 : id3)))
+            : ((k == 4u) ? id4 : ((k == 5u) ? id5 : ((k == 6u) ? id6 : id7)));
+    }
+
+    __device__ __forceinline__ uint32_t slotId(uint32_t k) const {
+        return slotPacked(k);
+    }
 
     __device__ __forceinline__ uint32_t rawId(uint32_t k) const {
-        return kMasked ? (ids[k] & ID_MASK) : ids[k];
+        const uint32_t v = slotPacked(k);
+        return kMasked ? (v & ID_MASK) : v;
     }
 
     __device__ __forceinline__ bool contains(uint32_t id) const {
-        bool hit = false;
-        #pragma unroll
-        for (uint32_t k = 0u; k < CAND_STRIDE; ++k) hit |= rawId(k) == id;
-        return hit;
+        if constexpr (kMasked) {
+            return ((id0 & ID_MASK) == id) || ((id1 & ID_MASK) == id) || ((id2 & ID_MASK) == id) || ((id3 & ID_MASK) == id)
+                || ((id4 & ID_MASK) == id) || ((id5 & ID_MASK) == id) || ((id6 & ID_MASK) == id) || ((id7 & ID_MASK) == id);
+        } else {
+            return (id0 == id) || (id1 == id) || (id2 == id) || (id3 == id)
+                || (id4 == id) || (id5 == id) || (id6 == id) || (id7 == id);
+        }
     }
 
     __device__ __forceinline__ bool containsRaw(uint32_t id) const { return contains(id); }
 
     __device__ __forceinline__ bool insert(uint32_t id, float dist2, bool isLocal = false) {
-        if (dist2 >= worstDist()) return false;
-        id |= isLocal ? LOCAL_BIT : 0u;
-        #pragma unroll
-        for (int k = CAND_STRIDE - 1; k >= 0; --k) {
-            if (dist2 >= distances[k]) continue;
-            const bool shift = k > 0 && dist2 < distances[k - 1];
-            ids[k] = shift ? ids[k - 1] : id;
-            distances[k] = shift ? distances[k - 1] : dist2;
+        if (dist2 >= d7) return false;
+        const uint32_t packed = kMasked ? (id | (isLocal ? LOCAL_BIT : 0u)) : id;
+        if (dist2 < d3) {
+            d7 = d6; id7 = id6;
+            d6 = d5; id6 = id5;
+            d5 = d4; id5 = id4;
+            d4 = d3; id4 = id3;
+            if (dist2 < d1) {
+                d3 = d2; id3 = id2;
+                d2 = d1; id2 = id1;
+                if (dist2 < d0) { d1 = d0; id1 = id0; d0 = dist2; id0 = packed; }
+                else            { d1 = dist2; id1 = packed; }
+            } else {
+                if (dist2 < d2) { d3 = d2; id3 = id2; d2 = dist2; id2 = packed; }
+                else            { d3 = dist2; id3 = packed; }
+            }
+        } else {
+            if (dist2 < d5) {
+                d7 = d6; id7 = id6;
+                d6 = d5; id6 = id5;
+                if (dist2 < d4) { d5 = d4; id5 = id4; d4 = dist2; id4 = packed; }
+                else            { d5 = dist2; id5 = packed; }
+            } else {
+                if (dist2 < d6) { d7 = d6; id7 = id6; d6 = dist2; id6 = packed; }
+                else            { d7 = dist2; id7 = packed; }
+            }
         }
         return true;
     }
 
-    __device__ __forceinline__ void erase(uint32_t id, float r2) {
-        bool move = false;
-        #pragma unroll
-        for (uint32_t k = 0u; k < CAND_STRIDE; ++k) {
-            move |= rawId(k) == id;
-            if (move) {
-                ids[k] = k + 1u < CAND_STRIDE ? ids[k + 1u] : INVALID_ID;
-                distances[k] = k + 1u < CAND_STRIDE ? distances[k + 1u] : r2;
-            }
+    __device__ __forceinline__ void erase(uint32_t target, float r2) {
+        const uint32_t r0 = kMasked ? (id0 & ID_MASK) : id0;
+        const uint32_t r1 = kMasked ? (id1 & ID_MASK) : id1;
+        const uint32_t r2v = kMasked ? (id2 & ID_MASK) : id2;
+        const uint32_t r3 = kMasked ? (id3 & ID_MASK) : id3;
+        const uint32_t r4 = kMasked ? (id4 & ID_MASK) : id4;
+        const uint32_t r5 = kMasked ? (id5 & ID_MASK) : id5;
+        const uint32_t r6 = kMasked ? (id6 & ID_MASK) : id6;
+        const uint32_t r7 = kMasked ? (id7 & ID_MASK) : id7;
+        if (r0 == target) {
+            id0 = id1; d0 = d1; id1 = id2; d1 = d2; id2 = id3; d2 = d3; id3 = id4; d3 = d4;
+            id4 = id5; d4 = d5; id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r1 == target) {
+            id1 = id2; d1 = d2; id2 = id3; d2 = d3; id3 = id4; d3 = d4;
+            id4 = id5; d4 = d5; id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r2v == target) {
+            id2 = id3; d2 = d3; id3 = id4; d3 = d4;
+            id4 = id5; d4 = d5; id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r3 == target) {
+            id3 = id4; d3 = d4; id4 = id5; d4 = d5; id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r4 == target) {
+            id4 = id5; d4 = d5; id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r5 == target) {
+            id5 = id6; d5 = d6; id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r6 == target) {
+            id6 = id7; d6 = d7; id7 = INVALID_ID; d7 = r2;
+        } else if (r7 == target) {
+            id7 = INVALID_ID; d7 = r2;
         }
     }
 
     __device__ __forceinline__ void promoteNonLocal() {
-        if (ids[0] == INVALID_ID || (ids[0] & LOCAL_BIT) == 0u) return;
-        uint32_t first = CAND_STRIDE;
-        uint32_t id = INVALID_ID;
-        float dist = 0.0f;
-        #pragma unroll
-        for (uint32_t k = CAND_STRIDE - 1u; k > 0u; --k) {
-            if (ids[k] != INVALID_ID && (ids[k] & LOCAL_BIT) == 0u) {
-                first = k;
-                id = ids[k];
-                dist = distances[k];
-            }
+        if (id0 == INVALID_ID || (id0 & LOCAL_BIT) == 0u) return;
+        if (id1 != INVALID_ID && (id1 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id1; float td = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id2 != INVALID_ID && (id2 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id2; float td = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id3 != INVALID_ID && (id3 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id3; float td = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id4 != INVALID_ID && (id4 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id4; float td = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id5 != INVALID_ID && (id5 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id5; float td = d5; id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id6 != INVALID_ID && (id6 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id6; float td = d6; id6 = id5; d6 = d5; id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+        } else if (id7 != INVALID_ID && (id7 & LOCAL_BIT) == 0u) {
+            uint32_t ti = id7; float td = d7; id7 = id6; d7 = d6; id6 = id5; d6 = d5; id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
         }
-        if (first == CAND_STRIDE) return;
-        #pragma unroll
-        for (uint32_t k = CAND_STRIDE - 1u; k > 0u; --k) {
-            if (k <= first) {
-                ids[k] = ids[k - 1u];
-                distances[k] = distances[k - 1u];
-            }
-        }
-        ids[0] = id;
-        distances[0] = dist;
     }
 };
 
 template <bool kMasked, int kWidth>
 __device__ __forceinline__ void mergeStNearest(StNearest<kMasked>& top, float r2) {
-    auto cur = top;
-    top.init(r2);
+    StNearest<kMasked> cur = top;
+    uint32_t o0 = INVALID_ID, o1 = INVALID_ID, o2 = INVALID_ID, o3 = INVALID_ID;
+    uint32_t o4 = INVALID_ID, o5 = INVALID_ID, o6 = INVALID_ID, o7 = INVALID_ID;
+    float d0 = r2, d1 = r2, d2 = r2, d3 = r2;
+    float d4 = r2, d5 = r2, d6 = r2, d7 = r2;
     #pragma unroll
-    for (uint32_t rank = 0u; rank < CAND_STRIDE; ++rank) {
-        uint32_t wid = cur.ids[0];
-        float wd = cur.distances[0];
+    for (uint32_t rank = 0u; rank < 8u; ++rank) {
+        uint32_t wid = cur.id0;
+        float wd = cur.d0;
         #pragma unroll
         for (int off = 1; off < kWidth; off <<= 1) {
             const uint32_t pid = __shfl_xor_sync(0xFFFFFFFFu, wid, off);
             const float pd = __shfl_xor_sync(0xFFFFFFFFu, wd, off);
             if (betterCand<kMasked>(pd, pid, wd, wid)) { wid = pid; wd = pd; }
         }
-        top.ids[rank] = wid;
-        top.distances[rank] = wd;
-        if (rank + 1u < CAND_STRIDE) {
+        if      (rank == 0u) { o0 = wid; d0 = wd; }
+        else if (rank == 1u) { o1 = wid; d1 = wd; }
+        else if (rank == 2u) { o2 = wid; d2 = wd; }
+        else if (rank == 3u) { o3 = wid; d3 = wd; }
+        else if (rank == 4u) { o4 = wid; d4 = wd; }
+        else if (rank == 5u) { o5 = wid; d5 = wd; }
+        else if (rank == 6u) { o6 = wid; d6 = wd; }
+        else                 { o7 = wid; d7 = wd; }
+        if (rank < 7u) {
             if (!__any_sync(0xFFFFFFFFu, wid != INVALID_ID)) break;
             if (wid != INVALID_ID) cur.erase(kMasked ? (wid & ID_MASK) : wid, r2);
         }
     }
+    top.id0 = o0; top.id1 = o1; top.id2 = o2; top.id3 = o3;
+    top.id4 = o4; top.id5 = o5; top.id6 = o6; top.id7 = o7;
+    top.d0  = d0; top.d1  = d1; top.d2  = d2; top.d3  = d3;
+    top.d4  = d4; top.d5  = d5; top.d6  = d6; top.d7  = d7;
 }
 
 using StVtTop = StNearest<true>;
@@ -1172,7 +1227,7 @@ __device__ __forceinline__ bool matchesVtRow(const uint32_t* row, uint32_t f) {
 // Non-fast mode (!kFastMode) runs the crowded-bucket wide scan (4b) and asks for 7 resident blocks
 // (28 warps/SM, the same as without the scan); kFastMode = true compiles it out with 0 min blocks.
 template <int kAdj, bool kAlwaysHash, bool kFastMode>
-__global__ void __launch_bounds__(128, !kFastMode ? 7 : 0) st_prop_ee_kernel(
+__global__ void __launch_bounds__(128, (!kFastMode && FCD_ST_KNN_SLOTS == 4) ? 7 : 0) st_prop_ee_kernel(
     StCudaParams u,
     const StEdgeGeo* __restrict__ edgeGeo,
     const uint32_t* __restrict__ edgeAdj8,
@@ -1577,11 +1632,14 @@ __global__ void __launch_bounds__(128, !kFastMode ? 7 : 0) st_prop_ee_kernel(
             t.id2 = __shfl_sync(0xFFFFFFFFu, top.id2, src); t.d2 = __shfl_sync(0xFFFFFFFFu, top.d2, src);
             t.id3 = __shfl_sync(0xFFFFFFFFu, top.id3, src); t.d3 = __shfl_sync(0xFFFFFFFFu, top.d3, src);
 #else
-            #pragma unroll
-            for (uint32_t k = 0u; k < CAND_STRIDE; ++k) {
-                t.ids[k] = __shfl_sync(0xFFFFFFFFu, top.ids[k], src);
-                t.distances[k] = __shfl_sync(0xFFFFFFFFu, top.distances[k], src);
-            }
+            t.id0 = __shfl_sync(0xFFFFFFFFu, top.id0, src); t.d0 = __shfl_sync(0xFFFFFFFFu, top.d0, src);
+            t.id1 = __shfl_sync(0xFFFFFFFFu, top.id1, src); t.d1 = __shfl_sync(0xFFFFFFFFu, top.d1, src);
+            t.id2 = __shfl_sync(0xFFFFFFFFu, top.id2, src); t.d2 = __shfl_sync(0xFFFFFFFFu, top.d2, src);
+            t.id3 = __shfl_sync(0xFFFFFFFFu, top.id3, src); t.d3 = __shfl_sync(0xFFFFFFFFu, top.d3, src);
+            t.id4 = __shfl_sync(0xFFFFFFFFu, top.id4, src); t.d4 = __shfl_sync(0xFFFFFFFFu, top.d4, src);
+            t.id5 = __shfl_sync(0xFFFFFFFFu, top.id5, src); t.d5 = __shfl_sync(0xFFFFFFFFu, top.d5, src);
+            t.id6 = __shfl_sync(0xFFFFFFFFu, top.id6, src); t.d6 = __shfl_sync(0xFFFFFFFFu, top.d6, src);
+            t.id7 = __shfl_sync(0xFFFFFFFFu, top.id7, src); t.d7 = __shfl_sync(0xFFFFFFFFu, top.d7, src);
 #endif
             wideCellScan<kAdj>(__shfl_sync(0xFFFFFFFFu, e, src), u, edgeGeo, vertAdj8Raw,
                                       faceHashCount + hashBase, faceHashSlots, faceEdges, lane, t);

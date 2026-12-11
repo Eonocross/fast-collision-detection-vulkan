@@ -13,6 +13,24 @@ namespace fcd {
 
 namespace {
 
+// Below sm_80 (e.g. Turing sm_75: 4 MB L2, smaller L1I, no hardware HMNMX2),
+// unrolling EE loops bloats SASS 3-4x and thrashes I-cache, and a 6 blocks/SM
+// cap keeps occupancy up without spills on CUDA 12.x and 13.x. Keep unrolling
+// and hardware HMNMX2 on sm_80+.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define MS_HAS_HMNMX2 0
+#define MS_EE_UNROLL _Pragma("unroll 1")
+#if FCD_ST_KNN_SLOTS == 4
+#define MS_EE_LB __launch_bounds__(128, 6)
+#else
+#define MS_EE_LB
+#endif
+#else
+#define MS_HAS_HMNMX2 1
+#define MS_EE_UNROLL _Pragma("unroll")
+#define MS_EE_LB
+#endif
+
 static constexpr uint32_t MS_MAX_FACES_PER_MESHLET = 32u;
 static constexpr uint32_t MS_MAX_VERTS_PER_MESHLET = 32u;
 static constexpr uint32_t MS_MAX_CLUSTER_VERTS     = 32u;
@@ -292,6 +310,21 @@ __device__ __forceinline__ __half2 msHalf2FromU32(uint32_t u) {
     return *reinterpret_cast<const __half2*>(&u);
 }
 
+// Hardware HMNMX2 was added in sm_80; below sm_80 ptxas emulates __hmax2 with
+// FP16<->FP32 round-trips. Because [minV, maxV] and [l, h] are valid intervals,
+// at most one of (minV - h) or (l - maxV) is positive, so clamping each to >0
+// via __hgt2_mask and adding stays purely in native FP16.
+__device__ __forceinline__ __half2 msGapHalf2(__half2 minV, __half2 maxV, __half2 l, __half2 h, __half2 z2) {
+#if MS_HAS_HMNMX2
+    return __hmax2(__hmax2(__hsub2(minV, h), __hsub2(l, maxV)), z2);
+#else
+    const __half2 a = __hsub2(minV, h), b = __hsub2(l, maxV);
+    const uint32_t ua = (*reinterpret_cast<const uint32_t*>(&a)) & __hgt2_mask(a, z2);
+    const uint32_t ub = (*reinterpret_cast<const uint32_t*>(&b)) & __hgt2_mask(b, z2);
+    return __hadd2(msHalf2FromU32(ua), msHalf2FromU32(ub));
+#endif
+}
+
 __device__ __forceinline__ void msTriBoxDistSq4(
     const MeshletTriBox4* __restrict__ tbPtr,
     __half2 lx, __half2 hx, __half2 ly, __half2 hy, __half2 lz, __half2 hz,
@@ -301,9 +334,9 @@ __device__ __forceinline__ void msTriBoxDistSq4(
     const uint4 w0 = __ldg(raw), w1 = __ldg(raw + 1), w2 = __ldg(raw + 2);
     const __half2 z2 = __float2half2_rn(0.0f);
     auto pairDist = [&](uint32_t minX, uint32_t minY, uint32_t minZ, uint32_t maxX, uint32_t maxY, uint32_t maxZ) {
-        const __half2 gx = __hmax2(__hmax2(__hsub2(msHalf2FromU32(minX), hx), __hsub2(lx, msHalf2FromU32(maxX))), z2);
-        const __half2 gy = __hmax2(__hmax2(__hsub2(msHalf2FromU32(minY), hy), __hsub2(ly, msHalf2FromU32(maxY))), z2);
-        const __half2 gz = __hmax2(__hmax2(__hsub2(msHalf2FromU32(minZ), hz), __hsub2(lz, msHalf2FromU32(maxZ))), z2);
+        const __half2 gx = msGapHalf2(msHalf2FromU32(minX), msHalf2FromU32(maxX), lx, hx, z2);
+        const __half2 gy = msGapHalf2(msHalf2FromU32(minY), msHalf2FromU32(maxY), ly, hy, z2);
+        const __half2 gz = msGapHalf2(msHalf2FromU32(minZ), msHalf2FromU32(maxZ), lz, hz, z2);
         return __hfma2(gx, gx, __hfma2(gy, gy, __hmul2(gz, gz)));
     };
     out01 = pairDist(w0.x, w0.z, w1.x, w1.z, w2.x, w2.z);
@@ -675,11 +708,22 @@ __device__ __forceinline__ __half msHalfPointBoxDistSq(
     __half bLoX, __half bLoY, __half bLoZ, __half bHiX, __half bHiY, __half bHiZ,
     __half qLoX, __half qLoY, __half qLoZ, __half qHiX, __half qHiY, __half qHiZ
 ) {
+#if MS_HAS_HMNMX2
     const __half z = __float2half_rn(0.0f);
     const __half gx = __hmax(__hmax(__hsub(bLoX, qHiX), __hsub(qLoX, bHiX)), z);
     const __half gy = __hmax(__hmax(__hsub(bLoY, qHiY), __hsub(qLoY, bHiY)), z);
     const __half gz = __hmax(__hmax(__hsub(bLoZ, qHiZ), __hsub(qLoZ, bHiZ)), z);
     return __hfma(gx, gx, __hfma(gy, gy, __hmul(gz, gz)));
+#else
+    const __half2 z2 = __float2half2_rn(0.0f);
+    const __half2 gxy = msGapHalf2(__halves2half2(bLoX, bLoY), __halves2half2(bHiX, bHiY),
+                                   __halves2half2(qLoX, qLoY), __halves2half2(qHiX, qHiY), z2);
+    const __half2 gzz = msGapHalf2(__halves2half2(bLoZ, bLoZ), __halves2half2(bHiZ, bHiZ),
+                                   __halves2half2(qLoZ, qLoZ), __halves2half2(qHiZ, qHiZ), z2);
+    const __half2 sq = __hmul2(gxy, gxy);
+    const __half2 sqz = __hmul2(gzz, gzz);
+    return __hadd(__hadd(__low2half(sq), __high2half(sq)), __low2half(sqz));
+#endif
 }
 
 __device__ __forceinline__ void msTestMeshletVt(
@@ -1339,7 +1383,7 @@ __device__ __forceinline__ void msReverifyOwnEdges(
     const uint4* __restrict__ reordEdgeInfo, const float4* __restrict__ pos4, Top4& top
 ) {
     if (own.x == MS_INVALID_ID) return;
-    #pragma unroll
+    MS_EE_UNROLL
     for (uint32_t k = 0u; k < 4u; ++k) {
         const uint32_t packed = msLane4(own, k);
         if (packed == MS_INVALID_ID) continue;
@@ -1381,7 +1425,9 @@ __device__ __forceinline__ void msTestEeCand(
             if (qe.stableHints) {
                 atomicMin(eeRevOut + oe * 4u + (revSlot & 3u), msEncodeHint(qe.re, qe.step));
             } else {
-                atomicExch(eeRevOut + oe * 4u + (revSlot & 3u), qe.re);
+                // Last writer wins either way; a plain store avoids atomicExch, which
+                // makes CUDA 13 generate much slower EE kernels on sm_75.
+                eeRevOut[oe * 4u + (revSlot & 3u)] = qe.re;
             }
         }
         if constexpr (!EE_BOTH_SIDES) return;
@@ -1408,7 +1454,7 @@ __device__ __forceinline__ void msTestEeQuad(
     const MeshletDirectNeighbors* __restrict__ reordVertAdj8, uint32_t* __restrict__ eeRevOut,
     Top4& top
 ) {
-    #pragma unroll
+    MS_EE_UNROLL
     for (uint32_t k = 0u; k < 4u; ++k) {
         if (k < count) {
             msTestEeCand(qe, msLane4(q, k), edgeCount, vertexCount, revGateSq, revSlot + k, doRevScatter,
@@ -1457,7 +1503,7 @@ __device__ __forceinline__ void msPullEdgeNeighbors(
         : make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
     const uint32_t rot = ((stepIdx >> 1u) & 1u) << 1u;
     uint32_t lastCand = MS_INVALID_ID;
-    #pragma unroll
+    MS_EE_UNROLL
     for (uint32_t k = 0u; k < COUNT; ++k) {
         if (top.worst == 0.0f) break;
         uint32_t ne;
@@ -1601,7 +1647,7 @@ __device__ __forceinline__ void msEmitEeTop4(
 // Kernel 5: Discovery EE (runs on discovery & CFL-triggered steps)
 // ============================================================================
 template<bool HIGH_RECALL, bool HAS_VIRTUAL>
-__global__ void ms_query_ee_kernel(
+__global__ void MS_EE_LB ms_query_ee_kernel(
     MeshletParams u,
     const float4* __restrict__ pos4,
     const uint4* __restrict__ reordEdgeInfo,
@@ -1641,15 +1687,15 @@ __global__ void ms_query_ee_kernel(
         const uint32_t vBase = u.vertexCount + (eInfo.w >> 8u);
         if (u0 < u.vertexCount && u1 < u.vertexCount) {
             const uint32_t maxSlot = u.meshletCount * 32u;
-            const uint4 rawVt0 = __ldg(vtTop4Slot + u0 * MS_CAND_STRIDE4), rawVt1 = __ldg(vtTop4Slot + u1 * MS_CAND_STRIDE4);
-            const uint4 vt0 = make_uint4(rawVt0.x & MS_ID_MASK, rawVt0.y & MS_ID_MASK, rawVt0.z & MS_ID_MASK, rawVt0.w & MS_ID_MASK);
-            const uint4 vt1 = make_uint4(rawVt1.x & MS_ID_MASK, rawVt1.y & MS_ID_MASK, rawVt1.z & MS_ID_MASK, rawVt1.w & MS_ID_MASK);
+            // Defer full vt0/vt1 loads until the face loop to keep register pressure low on sm_75.
+            const uint32_t vt0x = __ldg(&vtTop4Slot[u0 * MS_CAND_STRIDE4].x) & MS_ID_MASK;
+            const uint32_t vt1x = __ldg(&vtTop4Slot[u1 * MS_CAND_STRIDE4].x) & MS_ID_MASK;
             const uint4 own = __ldg(eeTop4In + re * MS_CAND_STRIDE4);
             bool hasRev = false;
             const uint4 rev = msConsumeRev(readRev, re, eeRevIn, hasRev, curStep, !HIGH_RECALL);
             const bool hasVirt = (vCnt > 0u) && msHasVirtSeed(vCnt, vBase, u.totalQueryCount, maxSlot, vtTop4Slot);
 
-            if (vt0.x >= maxSlot && vt1.x >= maxSlot && own.x == MS_INVALID_ID && !hasRev && !hasVirt) {
+            if (vt0x >= maxSlot && vt1x >= maxSlot && own.x == MS_INVALID_ID && !hasRev && !hasVirt) {
                 eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
 #if FCD_ST_KNN_SLOTS == 8
                 eeTop4Out[re * 2u + 1u] = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
@@ -1672,22 +1718,29 @@ __global__ void ms_query_ee_kernel(
                     msPullEdgeNeighbors<6u, true>(re, curStep, qe, u.edgeCount, u.vertexCount, reordEdgeAdj4, reordEdgeAdjExtra4, eeTop4In, reordEdgeInfo, pos4, reordVertAdj8, top);
                 }
 
+                const uint4 rawVt0 = __ldg(vtTop4Slot + u0 * MS_CAND_STRIDE4);
+                const uint4 vt0 = make_uint4(rawVt0.x & MS_ID_MASK, rawVt0.y & MS_ID_MASK, rawVt0.z & MS_ID_MASK, rawVt0.w & MS_ID_MASK);
                 const uint32_t totalQ = 2u + (hasVirt ? min(vCnt, 32u) : 0u);
                 uint32_t prevF = MS_INVALID_ID;
                 for (uint32_t qi = 0u; qi < totalQ; ++qi) {
-                    uint4 vts = (qi == 0u) ? vt0 : ((qi == 1u) ? vt1 : make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-                    if (qi >= 2u) {
+                    uint4 vts;
+                    if (qi == 0u) {
+                        vts = vt0;
+                    } else if (qi == 1u) {
+                        const uint4 rawVt1 = __ldg(vtTop4Slot + u1 * MS_CAND_STRIDE4);
+                        vts = make_uint4(rawVt1.x & MS_ID_MASK, rawVt1.y & MS_ID_MASK, rawVt1.z & MS_ID_MASK, rawVt1.w & MS_ID_MASK);
+                    } else {
                         const uint32_t sv = vBase + (qi - 2u);
                         if (sv >= u.totalQueryCount) break;
                         const uint4 rvs = __ldg(vtTop4Slot + sv * MS_CAND_STRIDE4);
                         vts = make_uint4(rvs.x & MS_ID_MASK, rvs.y & MS_ID_MASK, rvs.z & MS_ID_MASK, rvs.w & MS_ID_MASK);
                     }
-                    #pragma unroll
+                    MS_EE_UNROLL
                     for (uint32_t fj = 0u; fj < 4u; ++fj) {
                         const uint32_t fSlot = msLane4(vts, fj);
                         if (fSlot >= maxSlot) continue;
                         if (qi == 1u && msAnyEq4(vt0, fSlot)) continue;
-                        if (qi >= 2u && (fSlot == prevF || fSlot == vt0.x || fSlot == vt1.x)) continue;
+                        if (qi >= 2u && (fSlot == prevF || fSlot == vt0x || fSlot == vt1x)) continue;
                         prevF = fSlot;
                         const bool doScat = (fj <= 1u);
                         const uint4 fe4 = __ldg(meshletFaceReordEdges4 + fSlot);
@@ -1738,7 +1791,7 @@ __global__ void ms_query_ee_kernel(
 // Kernel 6: Amortized Reuse EE (clean CFL steps only)
 // ============================================================================
 template<bool HIGH_RECALL, bool HAS_VIRTUAL>
-__global__ void ms_reuse_ee_kernel(
+__global__ void MS_EE_LB ms_reuse_ee_kernel(
     MeshletParams u,
     const float4* __restrict__ pos4,
     const uint4* __restrict__ reordEdgeInfo,
@@ -1779,19 +1832,17 @@ __global__ void ms_reuse_ee_kernel(
             bool hasRev = false;
             const uint4 rev = msConsumeRev(readRev, re, eeRevIn, hasRev, curStep, !HIGH_RECALL);
             const uint32_t maxSlot = u.meshletCount * 32u;
-            const uint4 rawVt0 = __ldg(vtTop4Slot + u0 * MS_CAND_STRIDE4);
-            const uint4 rawVt1 = __ldg(vtTop4Slot + u1 * MS_CAND_STRIDE4);
-            const uint32_t vt0x = rawVt0.x & MS_ID_MASK;
-            const uint32_t vt1x = rawVt1.x & MS_ID_MASK;
-            const uint4 fe0 = (vt0x < maxSlot) ? __ldg(meshletFaceReordEdges4 + vt0x) : make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, 0u);
-            const uint4 fe1 = (vt1x < maxSlot && vt1x != vt0x) ? __ldg(meshletFaceReordEdges4 + vt1x) : make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, 0u);
-            const bool fe0Ok = EE_BOTH_SIDES ? vt0x < maxSlot : fe0.w > origE;
-            const bool fe1Ok = EE_BOTH_SIDES ? (vt1x < maxSlot && vt1x != vt0x) : fe1.w > origE;
+            // Defer full vt/fe loads until the face loop to keep register pressure low on sm_75.
+            const uint32_t vt0x = __ldg(&vtTop4Slot[u0 * MS_CAND_STRIDE4].x) & MS_ID_MASK;
+            const uint32_t vt1x = __ldg(&vtTop4Slot[u1 * MS_CAND_STRIDE4].x) & MS_ID_MASK;
+            const bool fe0Ok = (vt0x < maxSlot) && (EE_BOTH_SIDES || (__ldg(&meshletFaceReordEdges4[vt0x].w) > origE));
+            const bool fe1Ok = (vt1x < maxSlot && vt1x != vt0x) && (EE_BOTH_SIDES || (__ldg(&meshletFaceReordEdges4[vt1x].w) > origE));
             const bool hasVirt = (vCnt > 0u) && msHasVirtSeed(vCnt, vBase, u.totalQueryCount, maxSlot, vtTop4Slot);
             const bool evenStep = ((curStep & 1u) == 0u);
 
             bool skip = own.x == MS_INVALID_ID && !hasRev && simdN1 >= u.edgeCount && !fe0Ok && !fe1Ok && !hasVirt;
             if (skip && (vt0x < maxSlot || vt1x < maxSlot)) {
+                const uint4 rawVt0 = __ldg(vtTop4Slot + u0 * MS_CAND_STRIDE4), rawVt1 = __ldg(vtTop4Slot + u1 * MS_CAND_STRIDE4);
                 const uint32_t vt0y = rawVt0.y & MS_ID_MASK;
                 const uint32_t vt1y = rawVt1.y & MS_ID_MASK;
                 const auto noTargets = [&](uint32_t slot) {
@@ -1817,8 +1868,11 @@ __global__ void ms_reuse_ee_kernel(
                     if (vt0x < maxSlot || vt1x < maxSlot) {
                         const QueryEdge qe = msLoadQueryEdge(re, origE, u0, u1, pos4, curStep, !HIGH_RECALL);
                         const uint32_t revSlot = ((re * 2654435761u) + curStep) & 3u;
-                        if (vt0x < maxSlot) msTestEeQuad(fe0, 3u, qe, u.edgeCount, u.vertexCount, u.queryRadiusSq, revSlot, true, reordEdgeInfo, pos4, reordVertAdj8, eeRevOut, top);
-                        if (vt1x < maxSlot && vt1x != vt0x) msTestEeQuad(fe1, 3u, qe, u.edgeCount, u.vertexCount, u.queryRadiusSq, revSlot + 1u, true, reordEdgeInfo, pos4, reordVertAdj8, eeRevOut, top);
+                        MS_EE_UNROLL
+                        for (uint32_t si = 0u; si < 2u; ++si) {
+                            const uint32_t fx = (si == 0u) ? vt0x : ((vt1x != vt0x) ? vt1x : MS_INVALID_ID);
+                            if (fx < maxSlot) msTestEeQuad(__ldg(meshletFaceReordEdges4 + fx), 3u, qe, u.edgeCount, u.vertexCount, u.queryRadiusSq, revSlot + si, true, reordEdgeInfo, pos4, reordVertAdj8, eeRevOut, top);
+                        }
                     }
                 }
                 eeTop4Out[re * MS_CAND_STRIDE4] = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
@@ -1843,8 +1897,8 @@ __global__ void ms_reuse_ee_kernel(
                 uint32_t prevF = MS_INVALID_ID;
                 for (uint32_t qi = 0u; qi < totalQ; ++qi) {
                     uint4 raw;
-                    if (qi == 0u)      raw = rawVt0;
-                    else if (qi == 1u) raw = rawVt1;
+                    if (qi == 0u)      raw = __ldg(vtTop4Slot + u0 * MS_CAND_STRIDE4);
+                    else if (qi == 1u) raw = __ldg(vtTop4Slot + u1 * MS_CAND_STRIDE4);
                     else {
                         const uint32_t sv = vBase + (qi - 2u);
                         if (sv >= u.totalQueryCount) break;
@@ -1854,7 +1908,7 @@ __global__ void ms_reuse_ee_kernel(
                     // Preserve high-recall's rotating third endpoint face and top-2 virtual faces.
                     constexpr uint32_t MAX_FJ = HIGH_RECALL ? 3u : 4u;
                     const uint32_t fLim = (HIGH_RECALL && qi < 2u) ? 3u : 2u;
-                    #pragma unroll
+                    MS_EE_UNROLL
                     for (uint32_t fj = 0u; fj < MAX_FJ; ++fj) {
                         if constexpr (HIGH_RECALL) { if (fj >= fLim) break; }
                         const uint32_t fSlot = (HIGH_RECALL
@@ -1864,9 +1918,10 @@ __global__ void ms_reuse_ee_kernel(
                         if (fSlot == prevF || (qi >= 1u && fSlot == vt0x) || (qi >= 2u && fSlot == vt1x)) continue;
                         prevF = fSlot;
                         const bool doScat = HIGH_RECALL && ((fj == 0u) || (fj == 1u && evenStep));
-                        uint4 fe = (fSlot == vt0x) ? fe0 : ((fSlot == vt1x) ? fe1 : __ldg(meshletFaceReordEdges4 + fSlot));
+                        uint4 fe = __ldg(meshletFaceReordEdges4 + fSlot);
                         if (!EE_BOTH_SIDES && fe.w <= origE && !doScat) continue;
                         if (qi == 1u && fj == 0u && fe0Ok) {
+                            const uint4 fe0 = __ldg(meshletFaceReordEdges4 + vt0x);
                             if (fe.x == fe0.x || fe.x == fe0.y || fe.x == fe0.z) fe.x = MS_INVALID_ID;
                             if (fe.y == fe0.x || fe.y == fe0.y || fe.y == fe0.z) fe.y = MS_INVALID_ID;
                             if (fe.z == fe0.x || fe.z == fe0.y || fe.z == fe0.z) fe.z = MS_INVALID_ID;
@@ -2064,6 +2119,7 @@ struct MeshletKnnCuda::Impl {
     MeshletParams params{};
     uint32_t parity = 0u;
     uint32_t stepIdx = 0u;
+    bool useSerialDag = false;
     cudaStream_t auxStream = nullptr;
     cudaEvent_t evFork = nullptr;
     cudaEvent_t evJoin = nullptr;
@@ -2158,12 +2214,18 @@ struct MeshletKnnCuda::Impl {
         const uint32_t reuseVtTg = std::max<uint32_t>(1u, (u.totalQueryCount + MS_REUSE_VT_TG_SIZE - 1u) / MS_REUSE_VT_TG_SIZE);
         const uint32_t eeTg      = std::max<uint32_t>(1u, (u.edgeCount + MS_EE_TG_SIZE - 1u) / MS_EE_TG_SIZE);
 
+        // Discovery and reuse branches are mutually exclusive on doDiscFlag;
+        // on cc < 8 (e.g. T4), running serially avoids auxStream fork-join
+        // contention between early-exit and active blocks across 40 SMs.
+        const cudaStream_t reuseStream = useSerialDag ? stream : auxStream;
         ms_gather_pos_cfl_kernel<<<vTg, 256, 0, stream>>>(
             u, d_pos, d_reordToOrigV, d_pos4, d_prevPos4,
             d_doDiscFlag, d_counters, d_virtSampleInfo
         );
-        cudaEventRecord(evFork, stream);
-        cudaStreamWaitEvent(auxStream, evFork, 0);
+        if (!useSerialDag) {
+            cudaEventRecord(evFork, stream);
+            cudaStreamWaitEvent(auxStream, evFork, 0);
+        }
 
         ms_build_boxes_kernel<<<leafTg, 256, 0, stream>>>(
             u, d_meshletReordVerts, d_pos4, d_superBoxes, d_meshletFaceCount,
@@ -2191,26 +2253,28 @@ struct MeshletKnnCuda::Impl {
             );
         }
 
-        ms_reuse_vt_kernel<HAS_VIRTUAL><<<reuseVtTg, MS_REUSE_VT_TG_SIZE, 0, auxStream>>>(
+        ms_reuse_vt_kernel<HAS_VIRTUAL><<<reuseVtTg, MS_REUSE_VT_TG_SIZE, 0, reuseStream>>>(
             u, d_pos4, d_reordToOrigV, d_reordVertAdj8, vtIn, vtOut,
             d_meshletFaceReordVerts, d_faceAdj4, d_counters, d_vtV, d_vtF,
             d_doDiscFlag, d_virtSampleInfo
         );
         if (highRecall) {
-            ms_reuse_ee_kernel<true, HAS_VIRTUAL><<<eeTg, MS_EE_TG_SIZE, 0, auxStream>>>(
+            ms_reuse_ee_kernel<true, HAS_VIRTUAL><<<eeTg, MS_EE_TG_SIZE, 0, reuseStream>>>(
                 u, d_pos4, d_reordEdgeInfo, vtOut, d_meshletFaceReordEdges, d_reordVertAdj8,
                 d_counters, d_ee0, d_ee1, eeIn, eeOut, eeRevIn, eeRevOut,
                 d_reordEdgeAdj4, d_reordEdgeAdjExtra4, d_doDiscFlag
             );
         } else {
-            ms_reuse_ee_kernel<false, HAS_VIRTUAL><<<eeTg, MS_EE_TG_SIZE, 0, auxStream>>>(
+            ms_reuse_ee_kernel<false, HAS_VIRTUAL><<<eeTg, MS_EE_TG_SIZE, 0, reuseStream>>>(
                 u, d_pos4, d_reordEdgeInfo, vtOut, d_meshletFaceReordEdges, d_reordVertAdj8,
                 d_counters, d_ee0, d_ee1, eeIn, eeOut, eeRevIn, eeRevOut,
                 d_reordEdgeAdj4, d_reordEdgeAdj4, d_doDiscFlag
             );
         }
-        cudaEventRecord(evJoin, auxStream);
-        cudaStreamWaitEvent(stream, evJoin, 0);
+        if (!useSerialDag) {
+            cudaEventRecord(evJoin, auxStream);
+            cudaStreamWaitEvent(stream, evJoin, 0);
+        }
     }
 
     void launchDag(
@@ -2945,6 +3009,11 @@ MeshletKnnCuda::MeshletKnnCuda(
             impl->d_eeRevA && impl->d_eeRevB;
 
     if (valid) {
+        int dev = 0, ccMajor = 8;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            impl->useSerialDag = (ccMajor < 8);
+        }
         valid = (cudaStreamCreateWithFlags(&impl->auxStream, cudaStreamNonBlocking) == cudaSuccess)
              && (cudaEventCreateWithFlags(&impl->evFork, cudaEventDisableTiming) == cudaSuccess)
              && (cudaEventCreateWithFlags(&impl->evJoin, cudaEventDisableTiming) == cudaSuccess);

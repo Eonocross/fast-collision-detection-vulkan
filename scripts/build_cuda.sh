@@ -39,11 +39,10 @@ ARCH_FLAG=""
 if [ -n "${FCD_CUDA_ARCH:-}" ]; then
     ARCH_FLAG="-arch=${FCD_CUDA_ARCH}"
 elif command -v nvidia-smi >/dev/null 2>&1; then
-    # awk reads the whole list; head -n1 would SIGPIPE nvidia-smi on multi-GPU hosts and pipefail would abort.
-    CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | awk 'NR == 1 { gsub(/[.[:space:]]/, ""); print }')"
-    if [ -n "$CC" ]; then
-        ARCH_FLAG="-arch=sm_${CC}"
-    fi
+    # Build for every distinct GPU on the host, as build_cuda.ps1 and the CMake default do. nvidia-smi
+    # lists all GPUs whatever CUDA_VISIBLE_DEVICES says, so building for the first one only leaves no
+    # code for the others on a mixed host. awk reads the whole list (head would SIGPIPE nvidia-smi).
+    ARCH_FLAG="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | awk '{ gsub(/[.[:space:]]/, "") } /^[0-9]+$/ && !seen[$0]++ { printf "-gencode=arch=compute_%s,code=sm_%s ", $0, $0 }')"
 fi
 if [ -z "$ARCH_FLAG" ]; then
     ARCH_FLAG="-arch=native"

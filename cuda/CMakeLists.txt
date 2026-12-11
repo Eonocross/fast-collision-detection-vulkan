@@ -95,6 +95,24 @@ target_compile_options(fcd-bench-cuda PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/O2>
 )
 
+add_executable(fcd-bench-failure-modes
+    bench/failure_modes.cpp
+    ../core/src/collision_mesh.cpp
+)
+target_include_directories(fcd-bench-failure-modes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/bench
+)
+target_link_libraries(fcd-bench-failure-modes PRIVATE FastCollisionCUDA)
+target_compile_options(fcd-bench-failure-modes PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3>
+    $<$<CXX_COMPILER_ID:MSVC>:/O2>
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(fcd-test-core

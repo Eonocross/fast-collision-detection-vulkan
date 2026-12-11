@@ -61,6 +61,18 @@ both contacting and separated frames, all same-body searches and output writes.
 Construction, input upload, CPU oracle evaluation, and result readback are excluded.
 The CPU oracle validates accuracy; exact GPU BVH8 is the runtime comparator.
 
+## Recorded results
+
+The [RTX 3080 Ti Laptop report](results/rtx3080ti-laptop.md) includes all five backend
+configurations on both resolutions and body orders, with raw quality/timing data and
+exact source revisions. These are one-device measurements, not Metal results or a
+new kernel optimization. Read the recall columns alongside the timings.
+
+| Subdivisions per body face | Platen / sphere vertices | Jaws vertices |
+|---|---:|---:|
+| 12 | 1,732 | 2,598 |
+| 24 | 6,916 | 10,374 |
+
 ## Reproduce
 
 Build the backend from the revision being measured first, to avoid reusing a stale library.
@@ -98,8 +110,9 @@ python bench/rigid_deformable/summarize.py .build/rigid-deformable/n12 --output 
 boundaries, pure rigid transforms, nondegenerate triangles, deformation and
 contact/separation, then compares the spatial-hash oracle with exhaustive cross-body
 VT/EE enumeration for all 48 small-scene frames across both body orders. A scoring check
-also verifies tied partners and an intentionally missing slot. Mac/Linux CI runs this
-test; Linux includes ASan/UBSan.
+also verifies tied partners and an intentionally missing slot, reconstructs the frozen
+global Top-4 target, and checks that body-order reversal preserves exhaustive contact
+counts. Mac/Linux CI runs this test; Linux includes ASan/UBSan.
 
 ```sh
 c++ -std=c++17 -O2 -Icore/include -Icore/src bench/rigid_deformable/test.cpp core/src/collision_mesh.cpp -o test-rigid-deformable

@@ -1,0 +1,55 @@
+CASE n=12 reverse=1 frame=47 reconstructed=7971/7972 frozen=7971/7972
+MISSING query=2140 group_slots=1 hits=0
+  target=5143 d2=3.99614982598e-05 emitted=0
+  output=5138 d2=5.58188094146e-06
+  output=5139 d2=7.77710647526e-06
+  output=5142 d2=1.03642805698e-05
+  output=5140 d2=3.99691562052e-05
+CASE n=24 reverse=0 frame=0 reconstructed=57911/57912 frozen=57911/57912
+MISSING query=10279 group_slots=1 hits=0
+  target=16235 d2=1.72818508872e-05 emitted=0
+  output=16161 d2=1.72858835867e-05
+  output=16162 d2=1.72858835867e-05
+  output=16233 d2=1.72858835867e-05
+  output=19023 d2=1.72858835867e-05
+CASE n=24 reverse=0 frame=35 reconstructed=51299/51301 frozen=51299/51301
+MISSING query=13118 group_slots=1 hits=0
+  target=13191 d2=2.45336264015e-06 emitted=0
+  output=15626 d2=2.26408087656e-06
+  output=13122 d2=2.45340038418e-06
+  output=13193 d2=2.45340129368e-06
+  output=15627 d2=2.45340129368e-06
+MISSING query=13775 group_slots=1 hits=0
+  target=13848 d2=2.45336264015e-06 emitted=0
+  output=15644 d2=2.26408087656e-06
+  output=13779 d2=2.45340038418e-06
+  output=13850 d2=2.45340129368e-06
+  output=15645 d2=2.45340129368e-06
+CASE n=24 reverse=0 frame=47 reconstructed=57911/57912 frozen=57911/57912
+MISSING query=10282 group_slots=1 hits=0
+  target=16381 d2=1.72776326508e-05 emitted=0
+  output=16307 d2=1.72788986674e-05
+  output=16379 d2=1.72788986674e-05
+  output=19027 d2=1.72788986674e-05
+  output=19028 d2=1.72788986674e-05
+CASE n=24 reverse=1 frame=2 reconstructed=54288/54289 frozen=54288/54289
+MISSING query=3407 group_slots=1 hits=0
+  target=3480 d2=2.45336150329e-06 emitted=0
+  output=5276 d2=2.26408019444e-06
+  output=3411 d2=2.45340038418e-06
+  output=3482 d2=2.45340038418e-06
+  output=5277 d2=2.45340038418e-06
+CASE n=24 reverse=1 frame=35 reconstructed=47852/47853 frozen=47852/47853
+MISSING query=2750 group_slots=1 hits=0
+  target=2823 d2=2.45336264015e-06 emitted=0
+  output=5258 d2=2.26408087656e-06
+  output=2754 d2=2.45340038418e-06
+  output=2825 d2=2.45340129368e-06
+  output=5259 d2=2.45340129368e-06
+CASE n=24 reverse=1 frame=47 reconstructed=54288/54289 frozen=54288/54289
+MISSING query=8602 group_slots=1 hits=0
+  target=20582 d2=7.48564980313e-06 emitted=0
+  output=20577 d2=5.85321458857e-06
+  output=20578 d2=5.85999760006e-06
+  output=20579 d2=7.48759839553e-06
+  output=20648 d2=7.48759839553e-06

@@ -631,6 +631,10 @@ __global__ void grid_query_both_kernel(
                     const uint32_t h = gridHash3(cell) & u.hashMask;
                     idx = __ldg(&faceOffsets[h]);
                     end = min(idx + __ldg(&faceCounts[h]), u.faceEntryCap);
+                    if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                        activeMask &= (activeMask - 1u);
+                        continue;
+                    }
                     tag = gridCellTag(cell);
                     break;
                 }
@@ -652,6 +656,10 @@ __global__ void grid_query_both_kernel(
                             const uint32_t h = gridHash3(cell) & u.hashMask;
                             idx = __ldg(&faceOffsets[h]);
                             end = min(idx + __ldg(&faceCounts[h]), u.faceEntryCap);
+                            if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                                activeMask &= (activeMask - 1u);
+                                continue;
+                            }
                             tag = gridCellTag(cell);
                             break;
                         }
@@ -748,6 +756,10 @@ __global__ void grid_query_both_kernel(
                         const uint32_t h = gridHash3(cell) & u.hashMask;
                         idx = __ldg(&edgeOffsets[h]);
                         end = min(idx + __ldg(&edgeCounts[h]), u.edgeEntryCap);
+                        if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                            activeMask &= (activeMask - 1u);
+                            continue;
+                        }
                         tag = gridCellTag(cell);
                         break;
                     }
@@ -771,6 +783,10 @@ __global__ void grid_query_both_kernel(
                                 const uint32_t h = gridHash3(cell) & u.hashMask;
                                 idx = __ldg(&edgeOffsets[h]);
                                 end = min(idx + __ldg(&edgeCounts[h]), u.edgeEntryCap);
+                                if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                                    activeMask &= (activeMask - 1u);
+                                    continue;
+                                }
                                 tag = gridCellTag(cell);
                                 break;
                             }

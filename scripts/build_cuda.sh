@@ -58,6 +58,7 @@ nvcc -std=c++17 -O3 --use_fast_math ${ARCH_FLAG} \
     -shared \
     core/src/collision_mesh.cpp \
     core/src/fcd_core.cpp \
+    core/src/meshlet_build.cpp \
     cuda/src/st_knn.cu \
     cuda/src/bvh8.cu \
     cuda/src/grid_hash.cu \

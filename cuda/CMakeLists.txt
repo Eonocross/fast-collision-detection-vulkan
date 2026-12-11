@@ -46,6 +46,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 add_library(FastCollisionCUDA SHARED
     ../core/src/collision_mesh.cpp
     ../core/src/fcd_core.cpp
+    ../core/src/meshlet_build.cpp
     src/st_knn.cu
     src/bvh8.cu
     src/grid_hash.cu
@@ -119,6 +120,7 @@ if(BUILD_TESTING)
         ../tests/test_core.cpp
         ../core/src/collision_mesh.cpp
         ../core/src/fcd_core.cpp
+        ../core/src/meshlet_build.cpp
     )
     target_include_directories(fcd-test-core PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../core/include

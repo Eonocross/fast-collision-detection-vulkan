@@ -530,9 +530,88 @@ static void testMeshletHintPriorities() {
     }
 }
 
+static void testMeshletBuild() {
+    // Two disjoint 2x2 quads with long edges (0.1m >> 2 * 0.0075m) to exercise virtual samples
+    const float pos[8 * 3] = {
+        0.0f, 0.0f, 0.0f,  0.1f, 0.0f, 0.0f,  0.0f, 0.0f, 0.1f,  0.1f, 0.0f, 0.1f,
+        0.0f, 0.02f, 0.0f, 0.1f, 0.02f, 0.0f, 0.0f, 0.02f, 0.1f, 0.1f, 0.02f, 0.1f,
+    };
+    const uint32_t faces[4 * 3] = {
+        0, 2, 1,  1, 2, 3,
+        4, 6, 5,  5, 6, 7,
+    };
+    FcdCoreMesh* mesh = fcd_core_mesh_create(pos, 8, faces, 4, nullptr, 0, 0);
+    EXPECT_TRUE(mesh != nullptr);
+    const FcdCoreMeshView mv = fcd_core_mesh_view(mesh);
+
+    for (int32_t hr : {0, 1}) {
+        FcdCoreMeshletData* md = fcd_core_meshlet_build(
+            pos, mv.vertex_count, faces, mv.face_count, mv.edges, mv.edge_count,
+            mv.face_edges, mv.vert_adj8, mv.edge_adj8, mv.comp_ids,
+            mv.avg_edge_len, 0.0075f, hr, 0
+        );
+        EXPECT_TRUE(md != nullptr);
+        const FcdCoreMeshletView v = fcd_core_meshlet_view(md);
+        EXPECT_TRUE(v.vertex_count == 8u && v.face_count == 4u && v.edge_count == 10u);
+        EXPECT_TRUE(v.meshlet_count == 2u && v.slot_count == 64u);
+        EXPECT_TRUE(v.virt_sample_count > 0u && v.total_query_count == v.vertex_count + v.virt_sample_count);
+        EXPECT_TRUE(v.query_cluster_count > 0u && v.cluster_spans != nullptr);
+        EXPECT_TRUE(v.virt_sample_info != nullptr);
+        EXPECT_TRUE((v.reord_edge_adj_extra4 != nullptr) == (hr != 0));
+        EXPECT_TRUE((v.reord_edge_crease4 != nullptr) == (hr != 0));
+
+        // Every original vertex appears once in reord_to_orig_v
+        std::vector<bool> seenV(8, false);
+        for (uint32_t i = 0; i < v.vertex_count; ++i) {
+            EXPECT_TRUE(v.reord_to_orig_v[i] < 8u);
+            if (v.reord_to_orig_v[i] < 8u) seenV[v.reord_to_orig_v[i]] = true;
+        }
+        for (bool b : seenV) EXPECT_TRUE(b);
+
+        // Cluster spans partition [0, total_query_count)
+        uint32_t covered = 0u;
+        for (uint32_t c = 0; c < v.query_cluster_count; ++c) {
+            EXPECT_TRUE(v.cluster_spans[c * 2u] == covered);
+            covered += v.cluster_spans[c * 2u + 1u];
+        }
+        EXPECT_TRUE(covered == v.total_query_count);
+
+        fcd_core_meshlet_destroy(md);
+    }
+
+    // Error-return & NULL-safety checks
+    const FcdCoreMeshletView nullView = fcd_core_meshlet_view(nullptr);
+    EXPECT_TRUE(nullView.meshlet_count == 0u && nullView.reord_to_orig_v == nullptr);
+    EXPECT_TRUE(fcd_core_meshlet_build(pos, mv.vertex_count, faces, mv.face_count, mv.edges, mv.edge_count,
+                                       mv.face_edges, mv.vert_adj8, mv.edge_adj8, mv.comp_ids,
+                                       mv.avg_edge_len, 0.0f, 0, 0) == nullptr);
+    EXPECT_TRUE(fcd_core_meshlet_build(pos, mv.vertex_count, faces, mv.face_count, mv.edges, mv.edge_count,
+                                       mv.face_edges, mv.vert_adj8, mv.edge_adj8, mv.comp_ids,
+                                       mv.avg_edge_len, std::numeric_limits<float>::quiet_NaN(), 0, 0) == nullptr);
+    EXPECT_TRUE(fcd_core_meshlet_build(nullptr, mv.vertex_count, faces, mv.face_count, mv.edges, mv.edge_count,
+                                       mv.face_edges, mv.vert_adj8, mv.edge_adj8, mv.comp_ids,
+                                       mv.avg_edge_len, 0.0075f, 0, 0) == nullptr);
+    const uint32_t badFaces[3] = { 0, 1, 99 };
+    EXPECT_TRUE(fcd_core_meshlet_build(pos, mv.vertex_count, badFaces, 1, mv.edges, mv.edge_count,
+                                       mv.face_edges, mv.vert_adj8, mv.edge_adj8, mv.comp_ids,
+                                       mv.avg_edge_len, 0.0075f, 0, 0) == nullptr);
+
+    // Empty mesh builds cleanly without crashing
+    FcdCoreMeshletData* emptyMd = fcd_core_meshlet_build(
+        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0.01f, 0.0075f, 0, 0
+    );
+    EXPECT_TRUE(emptyMd != nullptr);
+    const FcdCoreMeshletView ev = fcd_core_meshlet_view(emptyMd);
+    EXPECT_TRUE(ev.meshlet_count == 0u && ev.slot_count == 32u && ev.total_query_count == 0u);
+    fcd_core_meshlet_destroy(emptyMd);
+
+    fcd_core_mesh_destroy(mesh);
+}
+
 int main() {
     testConfigAndScheduling();
     testMeshAndBvh8Geometry();
+    testMeshletBuild();
     testGpuMathPrimitives();
     testBvhWorstDistanceSelection();
     testMeshletHintPriorities();

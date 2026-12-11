@@ -46,7 +46,7 @@ Tiers are defined by **recall target, not by algorithm name**. Any method with t
 | `st-knn` | Tier 3 (`≥95%`) | `fast, s=6` | **3.041 ms** | 98.6% | 99.1% | 97.9% | 97.6% | PASS |
 | `meshlet-knn` | Tier 1 (Exact `100%`) | — | — | — | — | — | — | — |
 | `meshlet-knn` | Tier 2 (`≥99.5%`) | `s=6, high` | **3.619 ms** | 99.9% | 99.8% | 99.7% | 99.1% | PASS |
-| `meshlet-knn` | Tier 3 (`≥95%`) | `s=6` | **3.024 ms** | 99.9% | 99.5% | 99.7% | 98.4% | PASS |
+| `meshlet-knn` | Tier 3 (`≥95%`) | `s=6` | **3.083 ms** | 99.9% | 99.6% | 99.7% | 98.5% | PASS |
 
 *(Also tracked in `score_cuda.sh`: `st-knn (hash s=1)` Tier 2 = `5.445 ms`, `100.0% VT / 99.9% EE` Crit, `99.9% / 99.7%` Top-4.)*
 

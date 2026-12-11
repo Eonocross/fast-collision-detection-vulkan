@@ -9,6 +9,12 @@ Table~\ref{tab:pareto} summarizes our 3-method $\times$ 3-tier Pareto frontier o
 On the exact same Tesla~T4, pure stock Warp \STNCHash{} (\code{warp-fast}) achieves Tier~2 in \textbf{7.128\,ms} ($99.9\%$ VT / $99.6\%$ EE crit) and Warp \STNCMeshlet{} (\code{s=6}) achieves Tier~3 in \textbf{5.163\,ms} ($99.4\%$ / $98.9\%$ crit).
 Our Aaltonen-style flattened exact \code{grid-hash} reference runs in \textbf{17.186\,ms} (M5) and \textbf{15.302\,ms} (T4) at $100.0\% / 100.0\%$ recall.
 
+\paragraph{Optimized in-house vs.\ off-the-shelf baselines.}
+To avoid comparing \STNC{} against a strawman, both in-house baselines in Table~\ref{tab:pareto} are heavily optimized in Metal and CUDA.
+Our \code{bvh8} baseline uses an 8-wide FP16 LBVH with Morton-sorted primitives, bottom-up refit, register-resident Top-$K$ traversal, \emph{temporal Top-$K$ radius warm-start} (seeding each query's pruning threshold from the previous substep's $K$-th nearest distance, cutting exact T4 time by $\sim 17\%$), and an amortized rebuild mode (\code{amort, s=2}) with padded bounds.
+Our exact \code{grid-hash} baseline uses an Aaltonen-style flattened single-loop $3\times 3\times 3$ neighbor walk for SIMD/warp coherence, compact cell-sorted primitive storage, and register Top-$K$ filtering.
+To anchor these against off-the-shelf academic and production detectors, we also benchmark stock \emph{Newton/Warp} (Section~\ref{sec:newton}) and \emph{GIPC LBVH} on the same Suite~v3 frames and frozen oracle: on its own, our tuned \code{bvh8} is already $9.7\times$ faster than overflow-free Newton/Warp (A100) and $\sim 71\times$ faster than overflow-free GIPC LBVH (T4, 401.5 vs.\ 5.66\,ms), yet \STNC{} still outperforms \code{bvh8} by $1.8$--$2.1\times$.
+
 \begin{table*}[t]
   \centering
   \caption{\textbf{Suite~v3 (13 scenes) Pareto Frontier on Apple~M5 (Metal) and NVIDIA~Tesla~T4 (CUDA, \code{--device-only}).} All rows pass with \code{Invalid == 0}.}

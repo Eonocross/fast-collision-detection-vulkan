@@ -6,6 +6,8 @@
 //   * cuda/bench/main.cpp                      (CUDA scoreboard harness)
 //   * cuda/bench/warp_oracle.cpp               (includes main.cpp; feeds python/bench_warp.py)
 //   * baselines/gipc_lbvh/bench_gipc_lbvh.cu   (upstream GIPC reference baseline)
+//   * cuda/bench/scale_sweep.cpp               (mesh-scale sweep: the shear and fold trajectories
+//                                                below at 4K to 512K vertices)
 //
 // The Apple Metal harness mirrors these scenes in Sources/fcd-bench/SuiteScenes.swift, which
 // is also what the Metal reference baselines (baselines/metal_rt, baselines/bvtt_front) compile.
@@ -100,6 +102,55 @@ inline std::pair<std::vector<float>, std::vector<uint32_t>> makeSingleLayerCloth
     return {std::move(pos), std::move(faces)};
 }
 
+// Two-layer shear trajectory shared by `8K Two-Layer Shear`, `32K Two-Layer Shear` and the
+// mesh-scale sweep (cuda/bench/scale_sweep.cpp): the layers slide past each other along x and z
+// while rippling in y. `rest` is makeTwoLayerCloth(gridN, ...) output.
+inline std::vector<float> twoLayerShearFrame(const std::vector<float>& rest, int gridN, int step, float dt) {
+    std::vector<float> p = rest;
+    const float t = static_cast<float>(step) * dt;
+    const int n = gridN * gridN;
+    for (int layer = 0; layer < 2; ++layer) {
+        const float sign = (layer == 0) ? 1.0f : -1.0f;
+        for (int idx = 0; idx < n; ++idx) {
+            const int v = layer * n + idx;
+            const float x = rest[v * 3], z = rest[v * 3 + 2];
+            p[v * 3 + 0] = x + sign * 0.15f * t;
+            p[v * 3 + 1] = rest[v * 3 + 1] + 0.0032f * std::sin(12.0f * x + 18.0f * t * sign) * std::cos(10.0f * z);
+            p[v * 3 + 2] = z + sign * 0.08f * std::sin(6.0f * t);
+        }
+    }
+    return p;
+}
+
+// Single-layer U-fold trajectory shared by `8K Single-Layer Fold`, `32K Single-Layer Fold` and the
+// mesh-scale sweep: the x < 0 half lies folded under the x > 0 half around a 2.2 mm crease while the
+// top half slides and ripples. `rest` is makeSingleLayerCloth(gridN, ...) output.
+inline std::vector<float> singleLayerFoldFrame(const std::vector<float>& rest, int gridN, int step, float dt) {
+    std::vector<float> p = rest;
+    const float t = static_cast<float>(step) * dt;
+    const int vCnt = gridN * gridN;
+    const float bendR = 0.0022f;
+    const float slide = 0.06f * std::sin(10.0f * t);
+    const float pi = 3.14159265358979323846f;
+    for (int v = 0; v < vCnt; ++v) {
+        const float x = rest[v * 3];
+        const float z = rest[v * 3 + 2];
+        if (x < -bendR) {
+            p[v * 3 + 0] = -x - bendR;
+            p[v * 3 + 1] = 0.0f;
+        } else if (x <= bendR) {
+            const float ang = ((x + bendR) / (2.0f * bendR)) * pi;
+            p[v * 3 + 0] = -std::sin(ang) * bendR;
+            p[v * 3 + 1] = (1.0f - std::cos(ang)) * bendR;
+        } else {
+            p[v * 3 + 0] = (x - bendR) + slide;
+            p[v * 3 + 1] = 2.0f * bendR + 0.0018f * std::sin(14.0f * x + 16.0f * t) * std::cos(10.0f * z);
+        }
+        p[v * 3 + 2] = z;
+    }
+    return p;
+}
+
 inline std::vector<Scenario> makeScenarios() {
     const float dt = 1.0f / 300.0f;
     std::vector<Scenario> out;
@@ -110,22 +161,7 @@ inline std::vector<Scenario> makeScenarios() {
     std::vector<uint32_t> f8 = mesh_r8.second;
     out.push_back(Scenario{
         "8K Two-Layer Shear", r8, f8, 0.0075f, 30, {15, 20, 25, 29},
-        [r8, dt](int step) {
-            std::vector<float> p = r8;
-            const float t = static_cast<float>(step) * dt;
-            const int n = 64 * 64;
-            for (int layer = 0; layer < 2; ++layer) {
-                const float sign = (layer == 0) ? 1.0f : -1.0f;
-                for (int idx = 0; idx < n; ++idx) {
-                    const int v = layer * n + idx;
-                    const float x = r8[v * 3], z = r8[v * 3 + 2];
-                    p[v * 3 + 0] = x + sign * 0.15f * t;
-                    p[v * 3 + 1] = r8[v * 3 + 1] + 0.0032f * std::sin(12.0f * x + 18.0f * t * sign) * std::cos(10.0f * z);
-                    p[v * 3 + 2] = z + sign * 0.08f * std::sin(6.0f * t);
-                }
-            }
-            return p;
-        }
+        [r8, dt](int step) { return twoLayerShearFrame(r8, 64, step, dt); }
     });
 
     // S2: 8K Folding Impact
@@ -151,31 +187,7 @@ inline std::vector<Scenario> makeScenarios() {
     std::vector<uint32_t> fFold = mesh_rFold.second;
     out.push_back(Scenario{
         "8K Single-Layer Fold", rFold, fFold, 0.0075f, 30, {15, 20, 25, 29},
-        [rFold, dt](int step) {
-            std::vector<float> p = rFold;
-            const float t = static_cast<float>(step) * dt;
-            const int vCnt = 90 * 90;
-            const float bendR = 0.0022f;
-            const float slide = 0.06f * std::sin(10.0f * t);
-            const float pi = 3.14159265358979323846f;
-            for (int v = 0; v < vCnt; ++v) {
-                const float x = rFold[v * 3];
-                const float z = rFold[v * 3 + 2];
-                if (x < -bendR) {
-                    p[v * 3 + 0] = -x - bendR;
-                    p[v * 3 + 1] = 0.0f;
-                } else if (x <= bendR) {
-                    const float ang = ((x + bendR) / (2.0f * bendR)) * pi;
-                    p[v * 3 + 0] = -std::sin(ang) * bendR;
-                    p[v * 3 + 1] = (1.0f - std::cos(ang)) * bendR;
-                } else {
-                    p[v * 3 + 0] = (x - bendR) + slide;
-                    p[v * 3 + 1] = 2.0f * bendR + 0.0018f * std::sin(14.0f * x + 16.0f * t) * std::cos(10.0f * z);
-                }
-                p[v * 3 + 2] = z;
-            }
-            return p;
-        }
+        [rFold, dt](int step) { return singleLayerFoldFrame(rFold, 90, step, dt); }
     });
 
     // S4: 8K Rotated Crossing
@@ -223,22 +235,7 @@ inline std::vector<Scenario> makeScenarios() {
     std::vector<uint32_t> f32 = mesh_r32.second;
     out.push_back(Scenario{
         "32K Two-Layer Shear", r32, f32, 0.0075f, 25, {15, 20, 24},
-        [r32, dt](int step) {
-            std::vector<float> p = r32;
-            const float t = static_cast<float>(step) * dt;
-            const int n = 128 * 128;
-            for (int layer = 0; layer < 2; ++layer) {
-                const float sign = (layer == 0) ? 1.0f : -1.0f;
-                for (int idx = 0; idx < n; ++idx) {
-                    const int v = layer * n + idx;
-                    const float x = r32[v * 3], z = r32[v * 3 + 2];
-                    p[v * 3 + 0] = x + sign * 0.15f * t;
-                    p[v * 3 + 1] = r32[v * 3 + 1] + 0.0032f * std::sin(12.0f * x + 18.0f * t * sign) * std::cos(10.0f * z);
-                    p[v * 3 + 2] = z + sign * 0.08f * std::sin(6.0f * t);
-                }
-            }
-            return p;
-        }
+        [r32, dt](int step) { return twoLayerShearFrame(r32, 128, step, dt); }
     });
 
     // S6: 32K Single-Layer Fold (high-res single-component self-fold & sharp crease test)
@@ -247,31 +244,7 @@ inline std::vector<Scenario> makeScenarios() {
     std::vector<uint32_t> fFold32 = mesh_rFold32.second;
     out.push_back(Scenario{
         "32K Single-Layer Fold", rFold32, fFold32, 0.0075f, 25, {15, 20, 24},
-        [rFold32, dt](int step) {
-            std::vector<float> p = rFold32;
-            const float t = static_cast<float>(step) * dt;
-            const int vCnt = 180 * 180;
-            const float bendR = 0.0022f;
-            const float slide = 0.06f * std::sin(10.0f * t);
-            const float pi = 3.14159265358979323846f;
-            for (int v = 0; v < vCnt; ++v) {
-                const float x = rFold32[v * 3];
-                const float z = rFold32[v * 3 + 2];
-                if (x < -bendR) {
-                    p[v * 3 + 0] = -x - bendR;
-                    p[v * 3 + 1] = 0.0f;
-                } else if (x <= bendR) {
-                    const float ang = ((x + bendR) / (2.0f * bendR)) * pi;
-                    p[v * 3 + 0] = -std::sin(ang) * bendR;
-                    p[v * 3 + 1] = (1.0f - std::cos(ang)) * bendR;
-                } else {
-                    p[v * 3 + 0] = (x - bendR) + slide;
-                    p[v * 3 + 1] = 2.0f * bendR + 0.0018f * std::sin(14.0f * x + 16.0f * t) * std::cos(10.0f * z);
-                }
-                p[v * 3 + 2] = z;
-            }
-            return p;
-        }
+        [rFold32, dt](int step) { return singleLayerFoldFrame(rFold32, 180, step, dt); }
     });
 
     // S7: 8K Tight Twist (multi-layer pleated wringing — dense bucket pileup & heavy EE scissoring)

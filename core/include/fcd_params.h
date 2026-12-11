@@ -12,6 +12,7 @@ extern "C" {
 #define FCD_CAND_STRIDE              4u
 #define FCD_CAND_K                   4u
 #define FCD_HASH_SLOTS_VT            8u
+#define FCD_ST_MAX_HASH_BUCKETS      4194304u
 #define FCD_LOCAL_CREASE_R2          (0.0024f * 0.0024f)
 #define FCD_DEFAULT_QUERY_RADIUS     0.0075f
 #define FCD_ST_HASH_CELL_R_SCALE     0.75f

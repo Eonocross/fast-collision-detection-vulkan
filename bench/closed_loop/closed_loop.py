@@ -221,21 +221,46 @@ class PenetrationCounter:
 # ----------------------------------------------------------------------- scenes
 
 
-def grid(n, size):
-    xs = np.linspace(-size / 2, size / 2, n)
-    verts = [wp.vec3(float(x), float(y), 0.0) for y in xs for x in xs]
+def sheet(kind, n, size):
+    """A square sheet of about n * n vertices: (positions, faces, vertices per row).
+
+    right        right triangles, as in the Suite v3 grids
+    equilateral  equilateral triangles
+    sliver       right triangles four times longer than they are wide
+    graded       right triangles, three times finer in the middle of the sheet than at its sides
+    """
+    stretch = {"equilateral": math.sqrt(3) / 2, "sliver": 4.0}.get(kind, 1.0)
+    nx, ny = round(n * math.sqrt(stretch)), round(n / math.sqrt(stretch))
+    u, v = np.meshgrid(np.linspace(0, 1, nx), np.linspace(0, 1, ny))
+    if kind == "graded":
+        u, v = (t + 0.5 * np.sin(2 * np.pi * t) / (2 * np.pi) for t in (u, v))
+    x, y = (u - 0.5) * size, (v - 0.5) * size
+    if kind == "equilateral":
+        x[1::2] += size / (nx - 1) / 2
     faces = []
-    for y in range(n - 1):
-        for x in range(n - 1):
-            a, b, c, d = y * n + x, y * n + x + 1, (y + 1) * n + x, (y + 1) * n + x + 1
-            faces += [a, b, d, a, d, c] if (x + y) % 2 else [a, b, c, b, d, c]
-    return verts, faces
+    for row in range(ny - 1):
+        for col in range(nx - 1):
+            a = row * nx + col
+            b, c, d = a + 1, a + nx, a + nx + 1
+            # Rows alternate for equilateral triangles; a checkerboard otherwise, so folds have no favourite diagonal.
+            odd = row % 2 if kind == "equilateral" else (row + col) % 2
+            faces += [a, b, d, a, d, c] if odd else [a, b, c, b, d, c]
+    return np.stack([x, y, np.zeros_like(x)], axis=-1).reshape(-1, 3), faces, nx
 
 
-def add_cloth(builder, n, size, pos, rot):
-    verts, faces = grid(n, size)
-    builder.add_cloth_mesh(pos=pos, rot=rot, scale=1.0, vertices=verts, indices=faces, vel=wp.vec3(0.0), density=0.2,
-                           tri_ke=1e3, tri_ka=1e3, tri_kd=2e-4, edge_ke=1e-3, edge_kd=1e-2, particle_radius=0.003)  # fmt: skip
+def mean_edge(opt):
+    q, faces, _ = sheet(opt.mesh, opt.n, opt.size)
+    t = np.array(faces).reshape(-1, 3)
+    e = np.unique(np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1), axis=0)
+    return float(np.linalg.norm(q[e[:, 0]] - q[e[:, 1]], axis=1).mean())
+
+
+def add_cloth(builder, opt, pos, rot):
+    q, faces, _ = sheet(opt.mesh, opt.n, opt.size)
+    builder.add_cloth_mesh(
+        pos=pos, rot=rot, scale=1.0, vertices=[wp.vec3(*map(float, p)) for p in q], indices=faces, vel=wp.vec3(0.0),
+        density=0.2, tri_ke=1e3, tri_ka=1e3, tri_kd=2e-4, edge_ke=1e-3, edge_kd=1e-2, particle_radius=0.003,
+    )  # fmt: skip
 
 
 @wp.kernel
@@ -269,18 +294,20 @@ class Twist:
 
     gravity, turn_end, rate = 0.0, 10.0, math.pi / 3
 
-    def build(self, builder, n, size):
-        add_cloth(builder, n, size, wp.vec3(0.0), wp.quat_identity())
+    def build(self, builder, opt):
+        add_cloth(builder, opt, wp.vec3(0.0), wp.quat_identity())
 
-    def ready(self, model, n):
-        ends = np.r_[np.arange(n) * n, np.arange(n) * n + n - 1]
+    def ready(self, model, opt):
+        nx = sheet(opt.mesh, opt.n, opt.size)[2]
+        ny = model.particle_count // nx
+        ends = np.r_[np.arange(ny) * nx, np.arange(ny) * nx + nx - 1]
         flags = model.particle_flags.numpy()
         flags[ends] &= ~int(newton.ParticleFlags.ACTIVE)
         model.particle_flags = wp.array(flags, device=model.device)
         on = dict(device=model.device)
         self.ends = wp.array(ends, dtype=wp.int32, **on)
         self.rest = wp.array(model.particle_q.numpy()[ends], dtype=wp.vec3, **on)
-        self.sign = wp.array(np.r_[np.ones(n), -np.ones(n)], dtype=float, **on)
+        self.sign = wp.array(np.r_[np.ones(ny), -np.ones(ny)], dtype=float, **on)
         self.t = wp.zeros(1, dtype=float, **on)
 
     def drive(self, states, dt):
@@ -299,12 +326,12 @@ class Crumple:
 
     gravity = -9.81
 
-    def build(self, builder, n, size):
+    def build(self, builder, opt):
         builder.add_ground_plane()
         tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), math.radians(86.0))
-        add_cloth(builder, n, size, wp.vec3(0.0, 0.0, 0.6 * size), tilt)
+        add_cloth(builder, opt, wp.vec3(0.0, 0.0, 0.6 * opt.size), tilt)
 
-    def ready(self, model, n):
+    def ready(self, model, opt):
         pass
 
     def drive(self, states, dt):
@@ -316,12 +343,12 @@ class Stack(Crumple):
 
     layers = 5
 
-    def build(self, builder, n, size):
+    def build(self, builder, opt):
         builder.add_ground_plane()
         builder.add_shape_sphere(-1, xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()), radius=0.25)
         for i in range(self.layers):
             turn = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.35 * i)
-            add_cloth(builder, n, size, wp.vec3(0.0, 0.0, 0.62 + 0.04 * i), turn)
+            add_cloth(builder, opt, wp.vec3(0.0, 0.0, 0.62 + 0.04 * i), turn)
 
 
 SCENES = {"twist": Twist, "crumple": Crumple, "stack": Stack}
@@ -334,11 +361,11 @@ class Simulation:
     def __init__(self, scene, arm, opt):
         self.scene, self.arm = SCENES[scene](), arm
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, self.scene.gravity))
-        self.scene.build(builder, opt.n, opt.size)
+        self.scene.build(builder, opt)
         builder.color()
         self.model = model = builder.finalize(device=opt.device)
         model.soft_contact_ke, model.soft_contact_kd, model.soft_contact_mu = 1e3, 1e-1, 0.2
-        self.scene.ready(model, opt.n)
+        self.scene.ready(model, opt)
         self.solver = newton.solvers.SolverVBD(
             model,
             iterations=ITERATIONS,
@@ -442,6 +469,8 @@ def main():
     p.add_argument("--arm", nargs="+", default=["newton", "bvh8", "st-knn", "meshlet-high", "meshlet"], choices=list(ARMS))
     p.add_argument("--n", type=int, default=50, help="vertices along each side of a sheet")
     p.add_argument("--size", type=float, default=1.0, help="side of a sheet [m]")
+    p.add_argument("--mesh", default="right", choices=["right", "equilateral", "sliver", "graded"], help="triangle shape")
+    p.add_argument("--ratio", type=float, help="search radius as a multiple of the mean edge length, instead of --gap")
     p.add_argument("--gap", type=float, default=0.0015, help="search radius beyond the 2 mm contact distance [m]")
     p.add_argument("--frames", type=int, default=1000)
     p.add_argument("--rounds", type=int, default=1, help="searches per detection, all at the same positions")
@@ -455,7 +484,13 @@ def main():
     opt = p.parse_args()
     wp.config.quiet = True
     opt.out.mkdir(parents=True, exist_ok=True)
-    setup = {k: getattr(opt, k) for k in ("n", "size", "gap", "rounds", "per_iteration", "tag")}
+    edge = mean_edge(opt)
+    if opt.ratio:
+        opt.gap = opt.ratio * edge - MARGIN
+        if opt.gap <= 0:
+            p.error("--ratio makes the search radius smaller than the contact distance")
+    setup = {k: getattr(opt, k) for k in ("mesh", "n", "size", "gap", "rounds", "per_iteration", "tag")}
+    setup |= dict(mean_edge=edge, radius=MARGIN + opt.gap)
     for scene in opt.scene:
         for arm in opt.arm:
             result = (measure_time if opt.timing is not None else measure_penetration)(scene, arm, opt)

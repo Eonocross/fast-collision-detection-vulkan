@@ -19,17 +19,20 @@ Each run adds a line to `closed_loop_out/results.jsonl`. Runs differ even with t
 | Option | What it changes |
 |---|---|
 | `--scene` | `crumple`: a sheet dropped on its edge. `stack`: five sheets dropped on a ball. `twist`: a sheet wrung by two ends (Newton's `cloth_twist`). |
+| `--mesh` | Triangle shape: `right` (as in the Suite v3 grids), `equilateral`, `sliver` (four times longer than wide) or `graded` (three times finer in the middle of the sheet). |
+| `--ratio` | Search radius as a multiple of the mean edge length, in place of `--gap`. |
 | `--arm` | The detector. `newton` is the reference: Newton's own, with no limit per query. `none` is the control. |
 | `--per-iteration` | Search before every solver iteration (5 times a substep) instead of twice a substep. |
 | `--rounds N` | Repeat each search N times at the same positions. |
 | `--timing FRAME` | Measure milliseconds per frame from that frame on (CUDA). |
 
-`bvh8` keeps 4 pairs per query. To try 8 or 16, change `auto_k` in `core/include/fcd_core.h` and rebuild.
+`bvh8` keeps 4 pairs per query. To try 8 or 16, change `auto_k` in `core/include/fcd_core.h` and rebuild. For 8 in the other two, build with `-DFCD_ST_KNN_SLOTS=8`.
 
 ## Things to know
 
 - **Newton's default detector skips pairs that touch a 1-ring neighbour.** On its own that lets a tight twist penetrate (623 places after 1,000 frames at 2,500 vertices), so the `newton` arm turns the filter off. `newton-default` keeps it.
 - **Edge pairs have one owner.** Our detectors list each edge pair once, from the lower-numbered edge, so a query keeps its nearest higher-numbered edges.
-- **A penetration** is an edge that passes through a triangle it shares no vertex with, after any frame. One crossing fold can count as several.
+- **Our detectors skip 1-ring neighbours too**, unless they are within 2.4 mm (`FCD_LOCAL_CREASE_R2`). To see what that costs, raise it to `(1.0f * 1.0f)` in `core/include/fcd_params.h` and `Sources/FastCollision/Resources/fcd_gpu_common.h`, and rebuild.
+- **A penetration** is an edge that passes through a triangle it shares no vertex with, after any frame. One crossing fold can count as several. On a `sliver` crumple, ignore the one counted on the first frame: the sheet is still flat there, and it comes from roundoff.
 
-Results behind the paper's table are in [`results/a10.jsonl`](results/a10.jsonl), measured on an NVIDIA A10 with the detectors at 1b3d1d3.
+Results behind the paper's tables, measured on an NVIDIA A10, are in [`results/a10.jsonl`](results/a10.jsonl) (detectors at 1b3d1d3) and, for triangle shapes, [`results/a10_shapes.jsonl`](results/a10_shapes.jsonl) (each line names its detectors' commit, slots and whether the 1-ring filter was on).

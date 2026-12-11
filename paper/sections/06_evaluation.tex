@@ -191,7 +191,7 @@ The baseline harnesses average GPU time over every substep, including the first 
 % - Apples-to-apples Suite v3 (13-scene) external baselines: GIPC, Newton/Warp (Metal RT and BVTT recall are in Sec. baselines above; their reference-hardware timing is still open)
 \emph{In progress (see Paper RFC~\#114): unified operator ablations on Suite~v3 (13 scenes), closed-loop validation in further simulators, and Suite~v3 re-scoring of the remaining external baselines (GIPC LBVH, Newton/Warp).}
 
-\paragraph{Closed-loop validation (NeDO).}
+\paragraph{Closed-loop validation (NeDO)}
 Recall against an offline oracle does not show whether the pairs an operator drops matter to a solver.
 We therefore replace the contact detector of NeDO with each CUDA operator and run its \emph{two-layers} cloth scene
 (23{,}059 vertices, 4{,}040 eager solver steps, contact radius 8\,mm, both edge directions admitted for EE).
@@ -228,7 +228,7 @@ configuration we recommend.
   \end{tabular}
 \end{table}
 
-\paragraph{Closed-loop validation (Newton VBD).}
+\paragraph{Closed-loop validation (Newton VBD)}
 NeDO's scene is contact-dense throughout.
 To find where four slots suffice, we repeat the test in Newton's Vertex Block Descent (VBD) cloth solver~\cite{chen2024vbd} on four scenes of about 32{,}000 vertices: a sheet dropped on its edge (\emph{crumple}), five sheets dropped on a ball (\emph{stack}), the crumple on a finer mesh with a wider search radius (\emph{fine crumple}), and a sheet wrung by two ends (\emph{twist}).
 The solver is unmodified (10 substeps per frame, 4 iterations); only its contact list changes, and it searches twice per substep by default.
@@ -242,9 +242,21 @@ Twelve slots never penetrate in our runs; eight do so in one twist run.
 
 \emph{Searching more often} is a second remedy.
 Searching before every solver iteration (five times per substep) cuts fine crumple from 47 of 48 four-slot runs penetrating to 4 of 48, for 14--27\% more time per frame; exact BVH8 with 16 slots costs $2.2\times$ its four-slot time.
-It reduces twist penetrations by more than an order of magnitude but does not remove them.
+Searching more often reduces twist penetrations by more than an order of magnitude but does not remove them.
 Repeating the \STNCHash{} search four times at the same positions still penetrates in 7 of 12 fine-crumple runs, so most of the benefit needs the cloth to move between searches.
 Each search also resets VBD's bound on vertex motion, so part of the benefit may come from the solver rather than from the fresher list.
+
+\emph{Triangle shape.}
+The sheets above are grids of right triangles.
+Table~\ref{tab:vbd-shapes} repeats crumple and twist with equilateral triangles, with a grid three times finer in its middle than at its sides (\emph{graded}), and with right triangles four times longer than wide (\emph{sliver}).
+On the first three, shape changes how often a detector penetrates but not how many slots it needs: twist defeats four slots on every mesh, and sixteen never penetrate.
+
+Slivers fail for another reason.
+At $r/h=1.2$ every one of our detectors penetrates in every crumple run, exact BVH8 with 16 slots included, while Newton's own never does.
+The cause is the 1-ring filter: a target that touches a neighbor of the query is dropped unless it is within 2.4\,mm, however large $r$ is ($12.8$\,mm here).
+Without the filter, at $r=9.5$\,mm, exact BVH8 with 8 or 16 slots goes from penetrating in all 8 runs to none of 6; on the right-triangle crumple it adds at most 2\% to the frame time.
+Removing it does not fix smaller budgets, likely because neighbors then fill the slots: BVH8 with four slots and \STNCHash{} with four or eight still penetrate in all 6 runs, and \STNCHash{} gets worse on the graded sheet.
+The scoreboard's oracle applies the same filter, so its recall cannot show this loss.
 
 \begin{table*}[t]
   \centering
@@ -272,6 +284,31 @@ Each search also resets VBD's bound on vertex motion, so part of the benefit may
     \emph{Every iteration:} \STNCMeshlet{} (4) & 0 / 3 & 0 / 3 & 3 / 12 (4) & 2 / 2 (22) & 72 \\
     \midrule
     No self-contact (control) & 1 / 1 & 1 / 1 & 1 / 1 & 1 / 1 & 10 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Triangle shape in the Newton VBD closed loop (NVIDIA~A10, about 32{,}000 vertices).} Crumple (120 frames): runs with any penetration out of all runs, with the worst run's peak count in parentheses. Twist (800 frames): the peak count of the worse of two runs (one for Newton). $r/h$ is the search radius over each sheet's own mean edge length at rest.}
+  \label{tab:vbd-shapes}
+  \small
+  \begin{tabular}{@{}lrrrrrrrr@{}}
+    \toprule
+    & \multicolumn{4}{c}{\textbf{Crumple} ($r/h=1.2$)} & \multicolumn{4}{c}{\textbf{Twist} ($r/h=0.6$)} \\
+    \cmidrule(lr){2-5} \cmidrule(l){6-9}
+    \textbf{Detector (slots)} & \textbf{Right} & \textbf{Equilateral} & \textbf{Graded} & \textbf{Sliver} & \textbf{Right} & \textbf{Equilateral} & \textbf{Graded} & \textbf{Sliver} \\
+    \midrule
+    Newton (all pairs) & 0 / 1 & 0 / 1 & 0 / 1 & 0 / 1 & 0 & 0 & 0 & 0 \\
+    BVH8 exact (16) & 0 / 8 & 0 / 8 & 0 / 8 & 8 / 8 (171) & 0 & 0 & 0 & 0 \\
+    \midrule
+    BVH8 exact (8) & 0 / 8 & 0 / 8 & 1 / 8 (4) & 8 / 8 (161) & 17 & 19 & 16 & 0 \\
+    \STNCHash{} (8) & 0 / 8 & 0 / 8 & 0 / 8 & 8 / 8 (313) & 19 & 3 & 30 & 0 \\
+    \STNCMeshlet{}, high recall (8) & 0 / 8 & 0 / 8 & 4 / 8 (38) & 8 / 8 (447) & 20 & 5 & 23 & 0 \\
+    \midrule
+    BVH8 exact (4) & 1 / 8 (4) & 0 / 8 & 0 / 8 & 8 / 8 (250) & 281 & 341 & 424 & 120 \\
+    \STNCHash{} (4) & 3 / 8 (10) & 1 / 8 (2) & 1 / 8 (12) & 8 / 8 (462) & 422 & 411 & 565 & 195 \\
+    \STNCMeshlet{}, high recall (4) & 6 / 8 (30) & 0 / 8 & 6 / 8 (54) & 8 / 8 (1184) & 351 & 391 & 571 & 199 \\
     \bottomrule
   \end{tabular}
 \end{table*}

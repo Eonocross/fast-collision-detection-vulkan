@@ -25,10 +25,14 @@ int main() {
                 if(!reversed) referenceCounts[s.name][t]=counts;
                 else require(referenceCounts[s.name][t]==counts,"body order changed exhaustive contact counts");
                 const auto global=rd::oracle::evaluate(m,p,s.radius,4);
-                for(auto metric : {std::make_pair(&gold.global.vtTop,&global.vtTopK),std::make_pair(&gold.global.vtCrit,&global.vtCrit),
-                                   std::make_pair(&gold.global.eeTop,&global.eeTopK),std::make_pair(&gold.global.eeCrit,&global.eeCrit)}) {
-                    auto c=rd::score(*metric.first,*metric.second);require(c.hit==c.slots,"global Top-4 differs from frozen oracle");
-                }
+                auto checkGlobal = [&](const std::vector<fcd_bench::TieGroup>& groups, const rd::Set& expected) {
+                    const auto c = rd::score(groups, expected);
+                    require(c.hit == c.slots, "global Top-4 differs from frozen oracle");
+                };
+                checkGlobal(gold.global.vtTop, global.vtTopK);
+                checkGlobal(gold.global.vtCrit, global.vtCrit);
+                checkGlobal(gold.global.eeTop, global.eeTopK);
+                checkGlobal(gold.global.eeCrit, global.eeCrit);
                 rd::Set bruteV,bruteE;
                 for(uint32_t v=0;v<m.vertexCount;++v) for(uint32_t f=0;f<m.faceCount;++f)
                     if(rd::crossVt(s,m,v,f) && rd::distance(m,p,v,f,false)<s.radius*s.radius)

@@ -5,7 +5,7 @@ All official numbers are maintainer-verified apples-to-apples against our frozen
 
 \subsection{Suite v3 Pareto Frontier (Metal, CUDA \& Warp)}
 
-Table~\ref{tab:pareto} summarizes our 3-method $\times$ 3-tier Pareto frontier on Apple~M5 (Metal, \code{score.sh}) and NVIDIA~Tesla~T4 (CUDA, \code{score\_cuda.sh --device-only}).
+Table~\ref{tab:pareto} summarizes our 3-method $\times$ 3-tier Pareto frontier on Apple~M5 (Metal, \code{score.sh}) and NVIDIA~Tesla~T4 (CUDA, \code{score\_cuda.sh --device-only}), and Figure~\ref{fig:pareto} plots the same six configurations as time against Avg EE Top-4 recall.
 On the exact same Tesla~T4, pure stock Warp \STNCHash{} (\code{warp-fast}) achieves Tier~2 in \textbf{7.128\,ms} ($99.9\%$ VT / $99.6\%$ EE crit) and Warp \STNCMeshlet{} (\code{s=6}) achieves Tier~3 in \textbf{5.163\,ms} ($99.4\%$ / $98.9\%$ crit).
 Our Aaltonen-style flattened exact \code{grid-hash} reference runs in \textbf{17.186\,ms} (M5) and \textbf{15.302\,ms} (T4) at $100.0\% / 100.0\%$ recall.
 
@@ -33,6 +33,13 @@ To anchor these against off-the-shelf academic and production detectors, we also
     \bottomrule
   \end{tabular}
 \end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/pareto_frontier.pdf}
+  \caption{\textbf{Suite~v3 speed vs.\ recall on Apple~M5 and Tesla~T4.} The six configurations of Table~\ref{tab:pareto}: Sum GPU ms over the 13 scenes against Avg EE Top-4 recall. Filled markers lie on the Pareto front (no other configuration is faster with at least the same recall); hollow markers are dominated. Where the table gives one recall range for both GPUs, the marker sits at the middle of the range. Newton/Warp (A100) is measured on a different GPU and is not plotted. Generated from the table by \code{paper/figures/src/plot\_pareto.py}.}
+  \label{fig:pareto}
+\end{figure}
 
 \subsection{Newton/Warp on Suite~v3 (NVIDIA~A100)}
 \label{sec:newton}
@@ -109,7 +116,7 @@ Thick layered stacks or per-meshlet Top-$M$ candidate lists may need a larger $K
 It replays candidate streams recorded from \STNCHash{} (VT and EE queries) and \STNCMeshlet{} (per-meshlet Top-$M$) on the 12 Suite~v3 scenes recorded before \emph{8K Approaching Impact} was added, through nine generated kernels at each $K \in \{4, 8, 16, 32, 64\}$: seven list variants, each bitwise identical to a CPU reference on the replayed queries, and two floor kernels that stream the candidates without keeping a list.
 The scalar kernels run one query per thread: (a)~today's nested-branch \code{StTop4} shape generated for larger $K$, (a2)~a branch-free compare/select chain, and (b)~array insertion.
 The bitonic kernels run CAGRA-style~\cite{ootomo2024cagra} batched SIMD-group/warp bitonic merges on 32, 16, or $\min(K,32)$ lanes.
-Table~\ref{tab:kscaling} reports where the best bitonic kernel overtakes the best scalar one.
+Table~\ref{tab:kscaling} reports where the best bitonic kernel overtakes the best scalar one, and Figure~\ref{fig:kscaling} plots the underlying costs.
 Unlike Table~\ref{tab:pareto}, these are contributor measurements on an Apple~M5 and a Tesla~T4, not maintainer-verified scoreboard runs.
 \end{sloppypar}
 
@@ -131,6 +138,13 @@ Unlike Table~\ref{tab:pareto}, these are contributor measurements on an Apple~M5
     \bottomrule
   \end{tabular}
 \end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/kscaling.pdf}
+  \caption{\textbf{Top-$K$ maintenance cost vs.\ $K$ (\code{bench/topk}, \#107).} Median ns per streamed candidate over 2 passes $\times$ 7 interleaved rounds, log scales. ``Best scalar'' is the fastest of (a), (a2), and (b) at each $K$; ``best bitonic'' is the fastest of the 32-, 16-, and $\min(K,32)$-lane bitonic kernels. Shading: the $K$ from which the best bitonic kernel beats the best scalar one at that and every larger $K$ (``vs best'' in Table~\ref{tab:kscaling}). On T4, most of the early bitonic wins come from the coalesced 32-lane read of the candidate stream rather than from sorting, and the one-thread floor is not a lower bound; on M5, moving the 32-lane kernel onto the one-thread floor removes its \STNCHash{} wins up to $K=64$ (Section~\ref{sec:kscaling}). T4 replays every fourth \STNCHash{} query. Generated from the committed samples by \code{paper/figures/src/plot\_kscaling.py}.}
+  \label{fig:kscaling}
+\end{figure*}
 
 \paragraph{Findings.}
 (i)~At $K=64$ the bitonic merge wins on every recorded workload on both GPUs, at 0.38--0.67$\times$ the best scalar time on M5 and 0.49--0.70$\times$ on T4.

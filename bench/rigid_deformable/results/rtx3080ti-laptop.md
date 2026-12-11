@@ -1,6 +1,8 @@
 # Rigid-deformable boundary results: RTX 3080 Ti Laptop
 
 Backend: `78752e90b90d26572af417c03421430053388006` (main after #140).
+Main was subsequently integrated through `6a33eb9` (#141 scale sweep); the measured
+CUDA/core sources, build script, oracle and this benchmark are unchanged by that merge.
 Benchmark source: `a54fdc61c11385edfc0ac4df23a41681fc27d257`.
 Windows, CUDA 12.4.99, driver 596.08, MSVC 19.44, `sm_86`, K=4. AC power throughout; clocks unlocked.
 

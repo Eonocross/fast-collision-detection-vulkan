@@ -11,20 +11,21 @@ final class CollisionPipelines {
 
     private static let creationLock = NSLock()
 
-    static func load(device: MTLDevice, topK: Int, swept: Bool) throws -> CollisionPipelines {
-        let key = "\(ObjectIdentifier(device))-\(topK)-\(swept)" as NSString
+    static func load(device: MTLDevice, topK: Int, stTopK: Int = 4, swept: Bool) throws -> CollisionPipelines {
+        let key = "\(ObjectIdentifier(device))-\(topK)-\(stTopK)-\(swept)" as NSString
         if let existing = cache.object(forKey: key) { return existing }
         // Several detectors can start together before the first compilation finishes.
         creationLock.lock()
         defer { creationLock.unlock() }
         if let existing = cache.object(forKey: key) { return existing }
-        let result = try CollisionPipelines(device: device, topK: topK, swept: swept)
+        let result = try CollisionPipelines(device: device, topK: topK, stTopK: stTopK, swept: swept)
         cache.setObject(result, forKey: key)
         return result
     }
 
     /// BVH8 specialisation: Top-K per query, and whether the refit writes extrapolated positions.
     let topK: Int
+    let stTopK: Int
     let swept: Bool
 
     private static func inlineCommonHeader(_ source: String, shaderName: String, commonSrc: String) throws -> String {
@@ -130,9 +131,10 @@ final class CollisionPipelines {
     let psoGridScatterPrims: MTLComputePipelineState
     let psoGridQueryBoth: MTLComputePipelineState
 
-    private init(device: MTLDevice, topK: Int, swept: Bool) throws {
+    private init(device: MTLDevice, topK: Int, stTopK: Int, swept: Bool) throws {
         self.device = device
         self.topK = topK
+        self.stTopK = stTopK
         self.swept = swept
         // Load bundled Metal shaders + shared cross-backend GPU common header
         guard let commonUrl = Bundle.module.url(forResource: "fcd_gpu_common", withExtension: "h"),
@@ -156,7 +158,14 @@ final class CollisionPipelines {
         opts.languageVersion = .version3_0
         if #available(macOS 15.0, *) { opts.mathMode = .fast } else { opts.fastMathEnabled = true }
 
-        let stLib = try device.makeLibrary(source: stSrc, options: opts)
+        let stOpts = MTLCompileOptions()
+        stOpts.languageVersion = .version3_0
+        if #available(macOS 15.0, *) { stOpts.mathMode = .fast } else { stOpts.fastMathEnabled = true }
+        if stTopK == 8 {
+            stOpts.preprocessorMacros = ["FCD_ST_TOP_K": NSNumber(value: 8)]
+        }
+
+        let stLib = try device.makeLibrary(source: stSrc, options: stOpts)
         self.stLib = stLib
         let bvhOpts = opts.copy() as! MTLCompileOptions
         bvhOpts.preprocessorMacros = [

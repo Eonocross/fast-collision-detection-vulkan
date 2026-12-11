@@ -3,9 +3,13 @@ using namespace metal;
 
 #include "fcd_gpu_common.h"
 
+#ifndef FCD_ST_TOP_K
+#define FCD_ST_TOP_K 4
+#endif
+
 constant uint INVALID_ID = FCD_INVALID_ID;
-constant uint CAND_STRIDE = FCD_CAND_STRIDE;
-constant uint CAND_K = FCD_CAND_K;
+constant uint CAND_STRIDE = FCD_ST_TOP_K;
+constant uint CAND_K = FCD_ST_TOP_K;
 constant uint HASH_SLOTS_VT = FCD_HASH_SLOTS_VT;
 constant float LOCAL_CREASE_R2 = FCD_LOCAL_CREASE_R2;
 // Wide scan (st_prop_ee only): a short edge's EE list with an open slot whose midpoint bucket holds more
@@ -28,8 +32,151 @@ constant bool kWideScan    [[function_constant(5)]];
 typedef FcdStParams StMetalParams;
 typedef FcdStFaceGeo StFaceGeo;
 typedef FcdStEdgeGeo StEdgeGeo;
-typedef FcdStTop4 StTop4;
-typedef FcdStVtTop4 StVtTop4;
+
+#if FCD_ST_TOP_K == 8
+struct StTop8 {
+    uint id0, id1, id2, id3, id4, id5, id6, id7;
+    float d0, d1, d2, d3, d4, d5, d6, d7;
+
+    inline void init(float r2) {
+        id0 = INVALID_ID; id1 = INVALID_ID; id2 = INVALID_ID; id3 = INVALID_ID;
+        id4 = INVALID_ID; id5 = INVALID_ID; id6 = INVALID_ID; id7 = INVALID_ID;
+        d0 = r2; d1 = r2; d2 = r2; d3 = r2;
+        d4 = r2; d5 = r2; d6 = r2; d7 = r2;
+    }
+
+    inline bool contains(uint id) const {
+        return (id == id0) || (id == id1) || (id == id2) || (id == id3)
+            || (id == id4) || (id == id5) || (id == id6) || (id == id7);
+    }
+
+    inline bool insert(uint id, float dist2) {
+        if (dist2 >= d7) return false;
+        if (dist2 < d3) {
+            d7 = d6; id7 = id6;
+            d6 = d5; id6 = id5;
+            d5 = d4; id5 = id4;
+            d4 = d3; id4 = id3;
+            if (dist2 < d1) {
+                d3 = d2; id3 = id2;
+                d2 = d1; id2 = id1;
+                if (dist2 < d0) { d1 = d0; id1 = id0; d0 = dist2; id0 = id; }
+                else            { d1 = dist2; id1 = id; }
+            } else {
+                if (dist2 < d2) { d3 = d2; id3 = id2; d2 = dist2; id2 = id; }
+                else            { d3 = dist2; id3 = id; }
+            }
+        } else {
+            if (dist2 < d5) {
+                d7 = d6; id7 = id6;
+                d6 = d5; id6 = id5;
+                if (dist2 < d4) { d5 = d4; id5 = id4; d4 = dist2; id4 = id; }
+                else            { d5 = dist2; id5 = id; }
+            } else {
+                if (dist2 < d6) { d7 = d6; id7 = id6; d6 = dist2; id6 = id; }
+                else            { d7 = dist2; id7 = id; }
+            }
+        }
+        return true;
+    }
+};
+
+struct StVtTop8 {
+    uint id0, id1, id2, id3, id4, id5, id6, id7;
+    float d0, d1, d2, d3, d4, d5, d6, d7;
+    uint locMask;
+
+    inline void init(float r2) {
+        id0 = INVALID_ID; id1 = INVALID_ID; id2 = INVALID_ID; id3 = INVALID_ID;
+        id4 = INVALID_ID; id5 = INVALID_ID; id6 = INVALID_ID; id7 = INVALID_ID;
+        d0 = r2; d1 = r2; d2 = r2; d3 = r2;
+        d4 = r2; d5 = r2; d6 = r2; d7 = r2;
+        locMask = 0u;
+    }
+
+    inline bool contains(uint id) const {
+        return (id == id0) || (id == id1) || (id == id2) || (id == id3)
+            || (id == id4) || (id == id5) || (id == id6) || (id == id7);
+    }
+
+    inline void insertLocBit(uint pos, bool isLocal) {
+        uint lowMask = (1u << pos) - 1u;
+        locMask = (locMask & lowMask) | (((locMask & ~lowMask) << 1u) & 0xFFu) | (uint(isLocal) << pos);
+    }
+
+    inline void insert(uint id, float dist2, bool isLocal) {
+        if (dist2 >= d7) return;
+        if (dist2 < d3) {
+            d7 = d6; id7 = id6;
+            d6 = d5; id6 = id5;
+            d5 = d4; id5 = id4;
+            d4 = d3; id4 = id3;
+            if (dist2 < d1) {
+                d3 = d2; id3 = id2;
+                d2 = d1; id2 = id1;
+                if (dist2 < d0) { d1 = d0; id1 = id0; d0 = dist2; id0 = id; insertLocBit(0u, isLocal); }
+                else            { d1 = dist2; id1 = id; insertLocBit(1u, isLocal); }
+            } else {
+                if (dist2 < d2) { d3 = d2; id3 = id2; d2 = dist2; id2 = id; insertLocBit(2u, isLocal); }
+                else            { d3 = dist2; id3 = id; insertLocBit(3u, isLocal); }
+            }
+        } else {
+            if (dist2 < d5) {
+                d7 = d6; id7 = id6;
+                d6 = d5; id6 = id5;
+                if (dist2 < d4) { d5 = d4; id5 = id4; d4 = dist2; id4 = id; insertLocBit(4u, isLocal); }
+                else            { d5 = dist2; id5 = id; insertLocBit(5u, isLocal); }
+            } else {
+                if (dist2 < d6) { d7 = d6; id7 = id6; d6 = dist2; id6 = id; insertLocBit(6u, isLocal); }
+                else            { d7 = dist2; id7 = id; insertLocBit(7u, isLocal); }
+            }
+        }
+    }
+
+    inline void promoteNonLocal() {
+        if (id0 == INVALID_ID || (locMask & 1u) == 0u) return;
+        if (id1 != INVALID_ID && (locMask & 2u) == 0u) {
+            uint ti = id1; float td = d1;
+            id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~3u) | 2u;
+        } else if (id2 != INVALID_ID && (locMask & 4u) == 0u) {
+            uint ti = id2; float td = d2;
+            id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~7u) | ((locMask & 3u) << 1u);
+        } else if (id3 != INVALID_ID && (locMask & 8u) == 0u) {
+            uint ti = id3; float td = d3;
+            id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~15u) | ((locMask & 7u) << 1u);
+        } else if (id4 != INVALID_ID && (locMask & 16u) == 0u) {
+            uint ti = id4; float td = d4;
+            id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~31u) | ((locMask & 15u) << 1u);
+        } else if (id5 != INVALID_ID && (locMask & 32u) == 0u) {
+            uint ti = id5; float td = d5;
+            id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~63u) | ((locMask & 31u) << 1u);
+        } else if (id6 != INVALID_ID && (locMask & 64u) == 0u) {
+            uint ti = id6; float td = d6;
+            id6 = id5; d6 = d5; id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & ~127u) | ((locMask & 63u) << 1u);
+        } else if (id7 != INVALID_ID && (locMask & 128u) == 0u) {
+            uint ti = id7; float td = d7;
+            id7 = id6; d7 = d6; id6 = id5; d6 = d5; id5 = id4; d5 = d4; id4 = id3; d4 = d3; id3 = id2; d3 = d2; id2 = id1; d2 = d1; id1 = id0; d1 = d0; id0 = ti; d0 = td;
+            locMask = (locMask & 127u) << 1u;
+        }
+    }
+};
+
+typedef StTop8 StTop;
+typedef StVtTop8 StVtTop;
+inline float topWorst(thread const StTop& t) { return t.d7; }
+inline float topWorst(thread const StVtTop& t) { return t.d7; }
+#else
+typedef FcdStTop4 StTop;
+typedef FcdStVtTop4 StVtTop;
+inline float topWorst(thread const StTop& t) { return t.d3; }
+inline float topWorst(thread const StVtTop& t) { return t.d3; }
+#endif
 
 inline float3 readV3(device const float* arr, uint idx) {
     uint o = idx * 3u;
@@ -358,9 +505,10 @@ inline uint4 loadFaceAdj4(device const uint* raw, uint f) {
 inline void evalFaceCand(
     uint v, float3 p, thread const DirectNeighbors& ring, uint f,
     device const StFaceGeo* faceGeo,
-    thread StVtTop4& top
+    thread StVtTop& top
 ) {
-    if (top.d3 == 0.0f || f == INVALID_ID || top.contains(f)) return;
+    float worst = topWorst(top);
+    if (worst == 0.0f || f == INVALID_ID || top.contains(f)) return;
     const StFaceGeo g = faceGeo[f];
     uint la = as_type<uint>(g.a.w), lb = as_type<uint>(g.b.w), lc = as_type<uint>(g.c.w);
     if (v == la || v == lb || v == lc) return;
@@ -368,9 +516,9 @@ inline void evalFaceCand(
     float3 triHi = max(g.a.xyz, max(g.b.xyz, g.c.xyz));
     float3 gap = max(max(p - triHi, triLo - p), float3(0.0f));
     float gap2 = dot(gap, gap);
-    if (gap2 >= top.d3) return;
+    if (gap2 >= worst) return;
     float d2 = triangleDistSq(g.a.xyz, g.b.xyz, g.c.xyz, p);
-    if (d2 < top.d3) {
+    if (d2 < worst) {
         bool isLocal = isDirectNeighbor(la, ring)
                     || isDirectNeighbor(lb, ring)
                     || isDirectNeighbor(lc, ring);
@@ -409,11 +557,19 @@ kernel void st_prop_vt(
     }
 
     uint4 emitF = uint4(INVALID_ID);
+#if FCD_ST_TOP_K == 8
+    uint4 emitFHi = uint4(INVALID_ID);
+#endif
     uint emitCnt = 0u;
 
     if (v < u.vertexCount) {
         uint effDoHash = kAlwaysHash ? 1u : doHashFlag[u.detectCount & 1u];
+#if FCD_ST_TOP_K == 8
+        uint4 own = ((device const uint4*)vtCandIn)[v * 2u];
+        uint4 ownHi = ((device const uint4*)vtCandIn)[v * 2u + 1u];
+#else
         uint4 own = ((device const uint4*)vtCandIn)[v];
+#endif
         uint4 rev = ((device uint4*)vtRevIn)[v];
         bool hasRev = any(rev != uint4(INVALID_ID));
         if (hasRev) {
@@ -430,7 +586,12 @@ kernel void st_prop_vt(
             }
         }
         if (!kAlwaysHash && effDoHash == 0u && !hasSeed) {
+#if FCD_ST_TOP_K == 8
+            ((device uint4*)vtCandOut)[v * 2u] = uint4(INVALID_ID);
+            ((device uint4*)vtCandOut)[v * 2u + 1u] = uint4(INVALID_ID);
+#else
             ((device uint4*)vtCandOut)[v] = uint4(INVALID_ID);
+#endif
         } else {
             const DirectNeighbors ring = loadVertAdj8(vertAdj8Raw, v);
             float3 p = readV3(pos, v);
@@ -439,13 +600,21 @@ kernel void st_prop_vt(
             }
             float trackR2 = u.queryRadius * u.queryRadius;
 
-            StVtTop4 top;
+            StVtTop top;
             top.init(trackR2);
 
             evalFaceCand(v, p, ring, own.x, faceGeo, top);
             evalFaceCand(v, p, ring, own.y, faceGeo, top);
             evalFaceCand(v, p, ring, own.z, faceGeo, top);
             evalFaceCand(v, p, ring, own.w, faceGeo, top);
+#if FCD_ST_TOP_K == 8
+            if (ownHi.x != INVALID_ID) {
+                evalFaceCand(v, p, ring, ownHi.x, faceGeo, top);
+                evalFaceCand(v, p, ring, ownHi.y, faceGeo, top);
+                evalFaceCand(v, p, ring, ownHi.z, faceGeo, top);
+                evalFaceCand(v, p, ring, ownHi.w, faceGeo, top);
+            }
+#endif
 
             if (hasRev) {
                 evalFaceCand(v, p, ring, rev.x, faceGeo, top);
@@ -464,7 +633,11 @@ kernel void st_prop_vt(
                         evalFaceCand(v, p, ring, s0, faceGeo, top);
                     }
                 } else {
+#if FCD_ST_TOP_K == 8
+                    uint4 seeds = ((device const uint4*)vtCandIn)[nv * 2u];
+#else
                     uint4 seeds = ((device const uint4*)vtCandIn)[nv];
+#endif
                     if (seeds.x != INVALID_ID) {
                         evalFaceCand(v, p, ring, seeds.x, faceGeo, top);
                         if (effDoHash == 0u && seeds.y != INVALID_ID) {
@@ -474,7 +647,7 @@ kernel void st_prop_vt(
                 }
             }
 
-            if ((kAlwaysHash || effDoHash != 0u) && top.d3 > 0.0f) {
+            if ((kAlwaysHash || effDoHash != 0u) && topWorst(top) > 0.0f) {
                 device const uint* activeHashCount = faceHashCount + doHashFlag[5] * u.hashBuckets;
                 float invC = u.invHashCell;
                 int3 c0 = int3(floor(p * invC - 0.5f));
@@ -486,7 +659,7 @@ kernel void st_prop_vt(
                     for (uint dy = 0u; dy <= 1u; dy++) {
                         uint hyz = hy0 + dy * 19349663u + hz;
                         for (uint dx = 0u; dx <= 1u; dx++) {
-                            if (top.d3 == 0.0f) break;
+                            if (topWorst(top) == 0.0f) break;
                             uint h = (hx0 + dx * 73856093u + hyz) & u.hashMask;
                             uint cnt = activeHashCount[h];
                             if (cnt == 0u) continue;
@@ -495,7 +668,7 @@ kernel void st_prop_vt(
                             if (cnt > 1u) evalFaceCand(v, p, ring, slotsLo.y, faceGeo, top);
                             if (cnt > 2u) evalFaceCand(v, p, ring, slotsLo.z, faceGeo, top);
                             if (cnt > 3u) evalFaceCand(v, p, ring, slotsLo.w, faceGeo, top);
-                            if (cnt > 4u && top.d3 > 0.0f) {
+                            if (cnt > 4u && topWorst(top) > 0.0f) {
                                 const uint4 slotsHi = ((device const uint4*)faceHashSlots)[h * 2u + 1u];
                                 evalFaceCand(v, p, ring, slotsHi.x, faceGeo, top);
                                 if (cnt > 5u) evalFaceCand(v, p, ring, slotsHi.y, faceGeo, top);
@@ -545,7 +718,12 @@ kernel void st_prop_vt(
             }
             top.promoteNonLocal();
 
+#if FCD_ST_TOP_K == 8
+            ((device uint4*)vtCandOut)[v * 2u] = uint4(top.id0, top.id1, top.id2, top.id3);
+            ((device uint4*)vtCandOut)[v * 2u + 1u] = uint4(top.id4, top.id5, top.id6, top.id7);
+#else
             ((device uint4*)vtCandOut)[v] = uint4(top.id0, top.id1, top.id2, top.id3);
+#endif
 
             if (top.id0 != INVALID_ID) {
                 uint2 vf = ((device const uint2*)vertFace2)[v];
@@ -557,8 +735,13 @@ kernel void st_prop_vt(
                     uint nlSlot = baseSlot;
                     uint corner = (v + u.detectCount) % 3u;
                     uint ids[4] = { top.id0, top.id1, top.id2, top.id3 };
+#if FCD_ST_TOP_K == 8
+                    bool locs[4] = { (top.locMask & 1u) != 0u, (top.locMask & 2u) != 0u,
+                                     (top.locMask & 4u) != 0u, (top.locMask & 8u) != 0u };
+#else
                     bool locs[4] = { top.l0, top.l1, top.l2, top.l3 };
-                    for (uint k = 0u; k < CAND_K; k++) {
+#endif
+                    for (uint k = 0u; k < 4u; k++) {
                         uint fk = ids[k];
                         if (fk == INVALID_ID) continue;
                         const uint3 fv = uint3(as_type<uint>(faceGeo[fk].a.w), as_type<uint>(faceGeo[fk].b.w), as_type<uint>(faceGeo[fk].c.w));
@@ -590,7 +773,13 @@ kernel void st_prop_vt(
                     }
                 }
                 emitF = uint4(top.id0, top.id1, top.id2, top.id3);
+#if FCD_ST_TOP_K == 8
+                emitFHi = uint4(top.id4, top.id5, top.id6, top.id7);
+                emitCnt = 1u + uint(top.id1 != INVALID_ID) + uint(top.id2 != INVALID_ID) + uint(top.id3 != INVALID_ID)
+                        + uint(top.id4 != INVALID_ID) + uint(top.id5 != INVALID_ID) + uint(top.id6 != INVALID_ID) + uint(top.id7 != INVALID_ID);
+#else
                 emitCnt = 1u + uint(top.id1 != INVALID_ID) + uint(top.id2 != INVALID_ID) + uint(top.id3 != INVALID_ID);
+#endif
             }
         }
     }
@@ -609,6 +798,14 @@ kernel void st_prop_vt(
         if (maxW > 1u) { vtPairV[dst + 1u] = extV; vtPairF[dst + 1u] = kRemap ? facePerm[emitF.y] : emitF.y; }
         if (maxW > 2u) { vtPairV[dst + 2u] = extV; vtPairF[dst + 2u] = kRemap ? facePerm[emitF.z] : emitF.z; }
         if (maxW > 3u) { vtPairV[dst + 3u] = extV; vtPairF[dst + 3u] = kRemap ? facePerm[emitF.w] : emitF.w; }
+#if FCD_ST_TOP_K == 8
+        if (maxW > 4u) {
+            vtPairV[dst + 4u] = extV; vtPairF[dst + 4u] = kRemap ? facePerm[emitFHi.x] : emitFHi.x;
+            if (maxW > 5u) { vtPairV[dst + 5u] = extV; vtPairF[dst + 5u] = kRemap ? facePerm[emitFHi.y] : emitFHi.y; }
+            if (maxW > 6u) { vtPairV[dst + 6u] = extV; vtPairF[dst + 6u] = kRemap ? facePerm[emitFHi.z] : emitFHi.z; }
+            if (maxW > 7u) { vtPairV[dst + 7u] = extV; vtPairF[dst + 7u] = kRemap ? facePerm[emitFHi.w] : emitFHi.w; }
+        }
+#endif
     }
 }
 
@@ -617,9 +814,10 @@ inline bool evalEdgeCand(
     thread const DirectNeighbors& adjU0,
     thread const DirectNeighbors& adjU1,
     uint oe, device const StEdgeGeo* edgeGeo, device const uint* edgePerm,
-    thread StTop4& top
+    thread StTop& top
 ) {
-    if (top.d3 == 0.0f || oe == INVALID_ID) return false;
+    float worst = topWorst(top);
+    if (worst == 0.0f || oe == INVALID_ID) return false;
     uint extOe = kRemap ? edgePerm[oe] : oe;
     if (extOe <= extE || top.contains(oe)) return false;
     const StEdgeGeo g = edgeGeo[oe];
@@ -630,11 +828,11 @@ inline bool evalEdgeCand(
     float3 d2 = q1 - q0;
     float3 gap = max(max(loP - max(q0, q1), min(q0, q1) - hiP), float3(0.0f));
     float gap2 = dot(gap, gap);
-    if (gap2 >= top.d3) return false;
+    if (gap2 >= worst) return false;
     float eLenSq = dot(d2, d2);
     float invE = (eLenSq > 1.0e-12f) ? (1.0f / eLenSq) : 0.0f;
     float dist2 = closestEdgeEdgeDistSqFast(p0, d1, aLenSq, invA, q0, d2, eLenSq, invE);
-    if (dist2 < top.d3) {
+    if (dist2 < worst) {
         if (dist2 >= LOCAL_CREASE_R2 &&
             (isDirectNeighbor(v0, adjU0) || isDirectNeighbor(v1, adjU0) ||
              isDirectNeighbor(v0, adjU1) || isDirectNeighbor(v1, adjU1))) return false;
@@ -644,7 +842,7 @@ inline bool evalEdgeCand(
     return false;
 }
 
-inline void mergeWarpTop4(thread StTop4& top) {
+inline void mergeWarpTop4(thread StTop& top) {
     for (ushort offset = 1u; offset <= 16u; offset <<= 1u) {
         uint oi0 = simd_shuffle_xor(top.id0, offset);
         float od0 = simd_shuffle_xor(top.d0, offset);
@@ -658,6 +856,20 @@ inline void mergeWarpTop4(thread StTop4& top) {
         uint oi3 = simd_shuffle_xor(top.id3, offset);
         float od3 = simd_shuffle_xor(top.d3, offset);
         if (oi3 != INVALID_ID && !top.contains(oi3)) top.insert(oi3, od3);
+#if FCD_ST_TOP_K == 8
+        uint oi4 = simd_shuffle_xor(top.id4, offset);
+        float od4 = simd_shuffle_xor(top.d4, offset);
+        if (oi4 != INVALID_ID && !top.contains(oi4)) top.insert(oi4, od4);
+        uint oi5 = simd_shuffle_xor(top.id5, offset);
+        float od5 = simd_shuffle_xor(top.d5, offset);
+        if (oi5 != INVALID_ID && !top.contains(oi5)) top.insert(oi5, od5);
+        uint oi6 = simd_shuffle_xor(top.id6, offset);
+        float od6 = simd_shuffle_xor(top.d6, offset);
+        if (oi6 != INVALID_ID && !top.contains(oi6)) top.insert(oi6, od6);
+        uint oi7 = simd_shuffle_xor(top.id7, offset);
+        float od7 = simd_shuffle_xor(top.d7, offset);
+        if (oi7 != INVALID_ID && !top.contains(oi7)) top.insert(oi7, od7);
+#endif
     }
 }
 
@@ -668,9 +880,12 @@ inline void mergeWarpTop4(thread StTop4& top) {
 inline void wideCellScan(
     uint we, uint extWe, constant StMetalParams& u, device const StEdgeGeo* edgeGeo,
     device const uint* vertAdj8Raw, device const uint* faceHashCount, device const uint* faceHashSlots,
-    device const uint* faceEdges, device const uint* edgePerm, uint lane, thread StTop4& t
+    device const uint* faceEdges, device const uint* edgePerm, uint lane, thread StTop& t
 ) {
     uint i0 = t.id0, i1 = t.id1, i2 = t.id2, i3 = t.id3;
+#if FCD_ST_TOP_K == 8
+    uint i4 = t.id4, i5 = t.id5, i6 = t.id6, i7 = t.id7;
+#endif
     if (lane < 28u) {
         const StEdgeGeo g = edgeGeo[we];
         float3 p0 = g.p0.xyz;
@@ -697,11 +912,47 @@ inline void wideCellScan(
             }
         }
     }
-    if (simd_any(t.id0 != i0 || t.id1 != i1 || t.id2 != i2 || t.id3 != i3)) mergeWarpTop4(t);
+#if FCD_ST_TOP_K == 8
+    bool changed = (t.id0 != i0 || t.id1 != i1 || t.id2 != i2 || t.id3 != i3 ||
+                    t.id4 != i4 || t.id5 != i5 || t.id6 != i6 || t.id7 != i7);
+#else
+    bool changed = (t.id0 != i0 || t.id1 != i1 || t.id2 != i2 || t.id3 != i3);
+#endif
+    if (simd_any(changed)) mergeWarpTop4(t);
+}
+
+#if FCD_ST_TOP_K == 8
+inline void pushEeEmit(uint id, uint extE, device const uint* edgePerm, thread uint4& emitLo, thread uint4& emitHi, thread uint& emitCnt) {
+    if (id != INVALID_ID) {
+        uint ex = kRemap ? edgePerm[id] : id;
+        if (ex > extE) {
+            if (emitCnt < 4u) emitLo[emitCnt] = ex;
+            else              emitHi[emitCnt - 4u] = ex;
+            emitCnt++;
+        }
+    }
 }
 
 inline void storeEeList(
-    device uint* eeCandOut, device const uint* edgePerm, uint e, uint extE, thread const StTop4& top,
+    device uint* eeCandOut, device const uint* edgePerm, uint e, uint extE, thread const StTop& top,
+    thread uint4& emitLo, thread uint4& emitHi, thread uint& emitCnt
+) {
+    ((device uint4*)eeCandOut)[e * 2u] = uint4(top.id0, top.id1, top.id2, top.id3);
+    ((device uint4*)eeCandOut)[e * 2u + 1u] = uint4(top.id4, top.id5, top.id6, top.id7);
+    pushEeEmit(top.id0, extE, edgePerm, emitLo, emitHi, emitCnt);
+    pushEeEmit(top.id1, extE, edgePerm, emitLo, emitHi, emitCnt);
+    pushEeEmit(top.id2, extE, edgePerm, emitLo, emitHi, emitCnt);
+    pushEeEmit(top.id3, extE, edgePerm, emitLo, emitHi, emitCnt);
+    if (top.id4 != INVALID_ID) {
+        pushEeEmit(top.id4, extE, edgePerm, emitLo, emitHi, emitCnt);
+        pushEeEmit(top.id5, extE, edgePerm, emitLo, emitHi, emitCnt);
+        pushEeEmit(top.id6, extE, edgePerm, emitLo, emitHi, emitCnt);
+        pushEeEmit(top.id7, extE, edgePerm, emitLo, emitHi, emitCnt);
+    }
+}
+#else
+inline void storeEeList(
+    device uint* eeCandOut, device const uint* edgePerm, uint e, uint extE, thread const StTop& top,
     thread uint4& emitE, thread uint& emitCnt
 ) {
     ((device uint4*)eeCandOut)[e] = uint4(top.id0, top.id1, top.id2, top.id3);
@@ -710,6 +961,7 @@ inline void storeEeList(
     if (top.id2 != INVALID_ID) { uint ex = kRemap ? edgePerm[top.id2] : top.id2; if (ex > extE) emitE[emitCnt++] = ex; }
     if (top.id3 != INVALID_ID) { uint ex = kRemap ? edgePerm[top.id3] : top.id3; if (ex > extE) emitE[emitCnt++] = ex; }
 }
+#endif
 
 // ---------- Kernel 3a: Short-Edge VT-Face-Derived + Graph-JFA EE Propagation ----------
 kernel void st_prop_ee(
@@ -741,9 +993,12 @@ kernel void st_prop_ee(
         atomic_store_explicit(&indirectArgs[(u.detectCount & 1u) * 4u], 0u, memory_order_relaxed);
     }
     uint4 emitE = uint4(INVALID_ID);
+#if FCD_ST_TOP_K == 8
+    uint4 emitEHi = uint4(INVALID_ID);
+#endif
     uint emitCnt = 0u;
     uint extE = e;
-    StTop4 top;
+    StTop top;
     bool listOut = false;
     bool wideLane = false;
     if (kWideScan) top.init(u.queryRadius * u.queryRadius);
@@ -759,9 +1014,16 @@ kernel void st_prop_ee(
             uint effDoHash = kAlwaysHash ? 1u : doHashFlag[u.detectCount & 1u];
             uint u0 = as_type<uint>(self.p0.w);
             uint u1 = as_type<uint>(self.p1.w);
+#if FCD_ST_TOP_K == 8
+            uint4 vt0 = ((device const uint4*)vtCandOut)[u0 * 2u];
+            uint4 vt1 = ((device const uint4*)vtCandOut)[u1 * 2u];
+            uint4 own = ((device const uint4*)eeCandIn)[e * 2u];
+            uint4 ownHi = ((device const uint4*)eeCandIn)[e * 2u + 1u];
+#else
             uint4 vt0 = ((device const uint4*)vtCandOut)[u0];
             uint4 vt1 = ((device const uint4*)vtCandOut)[u1];
             uint4 own = ((device const uint4*)eeCandIn)[e];
+#endif
             uint4 revE = ((device uint4*)eeRevIn)[e];
             bool hasRevE = any(revE != uint4(INVALID_ID));
             if (hasRevE) {
@@ -779,7 +1041,12 @@ kernel void st_prop_ee(
                 }
             }
             if (!kAlwaysHash && !hasSeed && effDoHash == 0u) {
+#if FCD_ST_TOP_K == 8
+                ((device uint4*)eeCandOut)[e * 2u] = uint4(INVALID_ID);
+                ((device uint4*)eeCandOut)[e * 2u + 1u] = uint4(INVALID_ID);
+#else
                 ((device uint4*)eeCandOut)[e] = uint4(INVALID_ID);
+#endif
             } else {
                 extE = kRemap ? edgePerm[e] : e;
                 float invA = (aLenSq > 1.0e-12f) ? (1.0f / aLenSq) : 0.0f;
@@ -795,6 +1062,14 @@ kernel void st_prop_ee(
                 evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, own.y, edgeGeo, edgePerm, top);
                 evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, own.z, edgeGeo, edgePerm, top);
                 evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, own.w, edgeGeo, edgePerm, top);
+#if FCD_ST_TOP_K == 8
+                if (ownHi.x != INVALID_ID) {
+                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, ownHi.x, edgeGeo, edgePerm, top);
+                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, ownHi.y, edgeGeo, edgePerm, top);
+                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, ownHi.z, edgeGeo, edgePerm, top);
+                    evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, ownHi.w, edgeGeo, edgePerm, top);
+                }
+#endif
 
                 // On off-hash steps no spatial probe follows, so fold reverse feedback early to tighten top.d3.
                 if (!kAlwaysHash && effDoHash == 0u && hasRevE) {
@@ -811,7 +1086,11 @@ kernel void st_prop_ee(
                         uint ne = loadAdj8Elem(edgeAdj8, e, r * 2u + nbrOff);
                         if (ne == INVALID_ID && r != 0u) ne = loadAdj8Elem(edgeAdj8, e, nbrOff);
                         if (ne == INVALID_ID) continue;
+#if FCD_ST_TOP_K == 8
+                        uint4 seeds = ((device const uint4*)eeCandIn)[ne * 2u];
+#else
                         uint4 seeds = ((device const uint4*)eeCandIn)[ne];
+#endif
                         if (seeds.x == INVALID_ID) continue;
                         uint secondary = seeds[secondarySlot];
                         if (secondary == INVALID_ID) secondary = seeds.y;
@@ -822,7 +1101,11 @@ kernel void st_prop_ee(
                     for (uint k = 0u; k < 6u; k++) {
                         uint ne = loadAdj8Elem(edgeAdj8, e, k);
                         if (ne == INVALID_ID) break;
+#if FCD_ST_TOP_K == 8
+                        uint4 seeds = ((device const uint4*)eeCandIn)[ne * 2u];
+#else
                         uint4 seeds = ((device const uint4*)eeCandIn)[ne];
+#endif
                         if (seeds.x == INVALID_ID) continue;
                         uint secondary = seeds[secondarySlot];
                         if (secondary == INVALID_ID) secondary = seeds.y;
@@ -884,7 +1167,7 @@ kernel void st_prop_ee(
                 }
 
                 if (kAlwaysHash || effDoHash != 0u) {
-                    bool openSlot = top.d3 == trackR2;
+                    bool openSlot = topWorst(top) == trackR2;
                     if (openSlot || sentReverse) {
                         device const uint* activeHashCount = faceHashCount + doHashFlag[5] * u.hashBuckets;
                         float3 cellPos = (p0 + p1) * (0.5f * u.invHashCell);
@@ -968,7 +1251,11 @@ kernel void st_prop_ee(
                 if (kWideScan) {
                     listOut = true;
                 } else {
+#if FCD_ST_TOP_K == 8
+                    storeEeList(eeCandOut, edgePerm, e, extE, top, emitE, emitEHi, emitCnt);
+#else
                     storeEeList(eeCandOut, edgePerm, e, extE, top, emitE, emitCnt);
+#endif
                 }
             }
         }
@@ -981,16 +1268,26 @@ kernel void st_prop_ee(
         while (wideMask != 0u) {
             ushort src = ushort(ctz(wideMask));
             wideMask &= wideMask - 1u;
-            StTop4 t;
+            StTop t;
             t.id0 = simd_shuffle(top.id0, src); t.d0 = simd_shuffle(top.d0, src);
             t.id1 = simd_shuffle(top.id1, src); t.d1 = simd_shuffle(top.d1, src);
             t.id2 = simd_shuffle(top.id2, src); t.d2 = simd_shuffle(top.d2, src);
             t.id3 = simd_shuffle(top.id3, src); t.d3 = simd_shuffle(top.d3, src);
+#if FCD_ST_TOP_K == 8
+            t.id4 = simd_shuffle(top.id4, src); t.d4 = simd_shuffle(top.d4, src);
+            t.id5 = simd_shuffle(top.id5, src); t.d5 = simd_shuffle(top.d5, src);
+            t.id6 = simd_shuffle(top.id6, src); t.d6 = simd_shuffle(top.d6, src);
+            t.id7 = simd_shuffle(top.id7, src); t.d7 = simd_shuffle(top.d7, src);
+#endif
             wideCellScan(simd_shuffle(e, src), simd_shuffle(extE, src), u, edgeGeo, vertAdj8Raw,
                          faceHashCount + doHashFlag[5] * u.hashBuckets, faceHashSlots, faceEdges, edgePerm, lane, t);
             if (lane == src) top = t;
         }
+#if FCD_ST_TOP_K == 8
+        if (listOut) storeEeList(eeCandOut, edgePerm, e, extE, top, emitE, emitEHi, emitCnt);
+#else
         if (listOut) storeEeList(eeCandOut, edgePerm, e, extE, top, emitE, emitCnt);
+#endif
     }
 
     uint sgTotal = simd_sum(emitCnt);
@@ -1006,10 +1303,49 @@ kernel void st_prop_ee(
         if (maxW > 1u) { eePair0[dst + 1u] = extE; eePair1[dst + 1u] = emitE.y; }
         if (maxW > 2u) { eePair0[dst + 2u] = extE; eePair1[dst + 2u] = emitE.z; }
         if (maxW > 3u) { eePair0[dst + 3u] = extE; eePair1[dst + 3u] = emitE.w; }
+#if FCD_ST_TOP_K == 8
+        if (maxW > 4u) {
+            eePair0[dst + 4u] = extE; eePair1[dst + 4u] = emitEHi.x;
+            if (maxW > 5u) { eePair0[dst + 5u] = extE; eePair1[dst + 5u] = emitEHi.y; }
+            if (maxW > 6u) { eePair0[dst + 6u] = extE; eePair1[dst + 6u] = emitEHi.z; }
+            if (maxW > 7u) { eePair0[dst + 7u] = extE; eePair1[dst + 7u] = emitEHi.w; }
+        }
+#endif
     }
 }
 
-inline void eraseTop4Id(thread StTop4& top, uint target, float r2) {
+inline void eraseTop4Id(thread StTop& top, uint target, float r2) {
+#if FCD_ST_TOP_K == 8
+    if (top.id0 == target) {
+        top.id0 = top.id1; top.d0 = top.d1; top.id1 = top.id2; top.d1 = top.d2;
+        top.id2 = top.id3; top.d2 = top.d3; top.id3 = top.id4; top.d3 = top.d4;
+        top.id4 = top.id5; top.d4 = top.d5; top.id5 = top.id6; top.d5 = top.d6;
+        top.id6 = top.id7; top.d6 = top.d7; top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id1 == target) {
+        top.id1 = top.id2; top.d1 = top.d2; top.id2 = top.id3; top.d2 = top.d3;
+        top.id3 = top.id4; top.d3 = top.d4; top.id4 = top.id5; top.d4 = top.d5;
+        top.id5 = top.id6; top.d5 = top.d6; top.id6 = top.id7; top.d6 = top.d7;
+        top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id2 == target) {
+        top.id2 = top.id3; top.d2 = top.d3; top.id3 = top.id4; top.d3 = top.d4;
+        top.id4 = top.id5; top.d4 = top.d5; top.id5 = top.id6; top.d5 = top.d6;
+        top.id6 = top.id7; top.d6 = top.d7; top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id3 == target) {
+        top.id3 = top.id4; top.d3 = top.d4; top.id4 = top.id5; top.d4 = top.d5;
+        top.id5 = top.id6; top.d5 = top.d6; top.id6 = top.id7; top.d6 = top.d7;
+        top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id4 == target) {
+        top.id4 = top.id5; top.d4 = top.d5; top.id5 = top.id6; top.d5 = top.d6;
+        top.id6 = top.id7; top.d6 = top.d7; top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id5 == target) {
+        top.id5 = top.id6; top.d5 = top.d6; top.id6 = top.id7; top.d6 = top.d7;
+        top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id6 == target) {
+        top.id6 = top.id7; top.d6 = top.d7; top.id7 = INVALID_ID; top.d7 = r2;
+    } else if (top.id7 == target) {
+        top.id7 = INVALID_ID; top.d7 = r2;
+    }
+#else
     if (top.id0 == target) {
         top.id0 = top.id1; top.d0 = top.d1; top.id1 = top.id2; top.d1 = top.d2; top.id2 = top.id3; top.d2 = top.d3; top.id3 = INVALID_ID; top.d3 = r2;
     } else if (top.id1 == target) {
@@ -1019,13 +1355,18 @@ inline void eraseTop4Id(thread StTop4& top, uint target, float r2) {
     } else if (top.id3 == target) {
         top.id3 = INVALID_ID; top.d3 = r2;
     }
+#endif
 }
 
-inline void mergeWarpEeTop4(thread StTop4& top, float r2) {
-    StTop4 cur = top;
+inline void mergeWarpEeTop4(thread StTop& top, float r2) {
+    StTop cur = top;
     uint o0 = INVALID_ID, o1 = INVALID_ID, o2 = INVALID_ID, o3 = INVALID_ID;
     float d0 = r2, d1 = r2, d2 = r2, d3 = r2;
-    for (uint rank = 0u; rank < 4u; rank++) {
+#if FCD_ST_TOP_K == 8
+    uint o4 = INVALID_ID, o5 = INVALID_ID, o6 = INVALID_ID, o7 = INVALID_ID;
+    float d4 = r2, d5 = r2, d6 = r2, d7 = r2;
+#endif
+    for (uint rank = 0u; rank < CAND_K; rank++) {
         uint wid = cur.id0;
         float wd = cur.d0;
         for (ushort off = 1u; off <= 16u; off <<= 1u) {
@@ -1036,14 +1377,24 @@ inline void mergeWarpEeTop4(thread StTop4& top, float r2) {
         if (rank == 0u)      { o0 = wid; d0 = wd; }
         else if (rank == 1u) { o1 = wid; d1 = wd; }
         else if (rank == 2u) { o2 = wid; d2 = wd; }
-        else                 { o3 = wid; d3 = wd; }
-        if (rank < 3u) {
+        else if (rank == 3u) { o3 = wid; d3 = wd; }
+#if FCD_ST_TOP_K == 8
+        else if (rank == 4u) { o4 = wid; d4 = wd; }
+        else if (rank == 5u) { o5 = wid; d5 = wd; }
+        else if (rank == 6u) { o6 = wid; d6 = wd; }
+        else                 { o7 = wid; d7 = wd; }
+#endif
+        if (rank < CAND_K - 1u) {
             if (!simd_any(wid != INVALID_ID)) break;
             if (wid != INVALID_ID) eraseTop4Id(cur, wid, r2);
         }
     }
     top.id0 = o0; top.id1 = o1; top.id2 = o2; top.id3 = o3;
     top.d0  = d0; top.d1  = d1; top.d2  = d2; top.d3  = d3;
+#if FCD_ST_TOP_K == 8
+    top.id4 = o4; top.id5 = o5; top.id6 = o6; top.id7 = o7;
+    top.d4  = d4; top.d5  = d5; top.d6  = d6; top.d7  = d7;
+#endif
 }
 
 // ---------- Kernel 3b: Cooperative 1-SIMDgroup-per-Edge Long-Edge EE Propagation ----------
@@ -1076,9 +1427,16 @@ kernel void st_prop_ee_long(
     const StEdgeGeo self = edgeGeo[e];
     uint u0 = as_type<uint>(self.p0.w);
     uint u1 = as_type<uint>(self.p1.w);
+#if FCD_ST_TOP_K == 8
+    uint4 vt0 = ((device const uint4*)vtCandOut)[u0 * 2u];
+    uint4 vt1 = ((device const uint4*)vtCandOut)[u1 * 2u];
+    uint4 own = ((device const uint4*)eeCandIn)[e * 2u];
+    uint4 ownHi = ((device const uint4*)eeCandIn)[e * 2u + 1u];
+#else
     uint4 vt0 = ((device const uint4*)vtCandOut)[u0];
     uint4 vt1 = ((device const uint4*)vtCandOut)[u1];
     uint4 own = ((device const uint4*)eeCandIn)[e];
+#endif
 
     uint myRev = INVALID_ID;
     if (lane < 4u) {
@@ -1101,7 +1459,7 @@ kernel void st_prop_ee_long(
         hasSeed = simd_any(nbSeed);
     }
     if (!kAlwaysHash && !hasSeed && effDoHash == 0u) {
-        if (lane < 4u) eeCandOut[e * 4u + lane] = INVALID_ID;
+        if (lane < CAND_STRIDE) eeCandOut[e * CAND_STRIDE + lane] = INVALID_ID;
         return;
     }
 
@@ -1117,12 +1475,16 @@ kernel void st_prop_ee_long(
     const DirectNeighbors adjU0 = loadVertAdj8(vertAdj8Raw, u0);
     const DirectNeighbors adjU1 = loadVertAdj8(vertAdj8Raw, u1);
 
-    StTop4 top;
+    StTop top;
     top.init(trackR2);
 
     bool dirty = false;
-    if (lane < 4u) {
+    if (lane < CAND_STRIDE) {
+#if FCD_ST_TOP_K == 8
+        uint ownCand = (lane < 4u) ? own[lane] : ownHi[lane - 4u];
+#else
         uint ownCand = own[lane];
+#endif
         dirty |= evalEdgeCand(extE, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, ownCand, edgeGeo, edgePerm, top);
     }
 
@@ -1131,7 +1493,11 @@ kernel void st_prop_ee_long(
         uint k = lane >> 1u;
         uint ne = loadAdj8Elem(edgeAdj8, e, k);
         if (ne != INVALID_ID) {
+#if FCD_ST_TOP_K == 8
+            uint4 seeds = ((device const uint4*)eeCandIn)[ne * 2u];
+#else
             uint4 seeds = ((device const uint4*)eeCandIn)[ne];
+#endif
             if (seeds.x != INVALID_ID) {
                 uint cand = ((lane & 1u) == 0u)
                     ? seeds.x
@@ -1168,7 +1534,7 @@ kernel void st_prop_ee_long(
         mergeWarpEeTop4(top, trackR2);
     }
 
-    bool openSlot = top.d3 == trackR2;
+    bool openSlot = topWorst(top) == trackR2;
     bool freshProbe = (kAlwaysHash || effDoHash != 0u);
     bool reuseProbe = !kAlwaysHash && effDoHash == 0u &&
                       u.detectCount - doHashFlag[2] == 1u && doHashFlag[3] != 0u;
@@ -1273,6 +1639,26 @@ kernel void st_prop_ee_long(
     }
 
     if (lane == 0u) {
+#if FCD_ST_TOP_K == 8
+        uint4 emitE = uint4(INVALID_ID);
+        uint4 emitEHi = uint4(INVALID_ID);
+        uint emitCnt = 0u;
+        storeEeList(eeCandOut, edgePerm, e, extE, top, emitE, emitEHi, emitCnt);
+        if (emitCnt > 0u) {
+            uint dst = atomic_fetch_add_explicit(&pairCounts[1], emitCnt, memory_order_relaxed);
+            uint maxW = (dst < u.maxEePairs) ? min(emitCnt, u.maxEePairs - dst) : 0u;
+            if (maxW > 0u) { eePair0[dst]      = extE; eePair1[dst]      = emitE.x; }
+            if (maxW > 1u) { eePair0[dst + 1u] = extE; eePair1[dst + 1u] = emitE.y; }
+            if (maxW > 2u) { eePair0[dst + 2u] = extE; eePair1[dst + 2u] = emitE.z; }
+            if (maxW > 3u) { eePair0[dst + 3u] = extE; eePair1[dst + 3u] = emitE.w; }
+            if (maxW > 4u) {
+                eePair0[dst + 4u] = extE; eePair1[dst + 4u] = emitEHi.x;
+                if (maxW > 5u) { eePair0[dst + 5u] = extE; eePair1[dst + 5u] = emitEHi.y; }
+                if (maxW > 6u) { eePair0[dst + 6u] = extE; eePair1[dst + 6u] = emitEHi.z; }
+                if (maxW > 7u) { eePair0[dst + 7u] = extE; eePair1[dst + 7u] = emitEHi.w; }
+            }
+        }
+#else
         ((device uint4*)eeCandOut)[e] = uint4(top.id0, top.id1, top.id2, top.id3);
         uint4 emitE = uint4(INVALID_ID);
         uint emitCnt = 0u;
@@ -1288,5 +1674,6 @@ kernel void st_prop_ee_long(
             if (maxW > 2u) { eePair0[dst + 2u] = extE; eePair1[dst + 2u] = emitE.z; }
             if (maxW > 3u) { eePair0[dst + 3u] = extE; eePair1[dst + 3u] = emitE.w; }
         }
+#endif
     }
 }

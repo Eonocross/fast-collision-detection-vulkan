@@ -14,11 +14,15 @@ struct AlgoScore {
     var sceneCount: Int = 0
 }
 
-// Parse optional `--json <path>`
+// Parse optional `--json <path>` and `--top-k <4|8>`
 var jsonOutPath: String? = nil
+var benchTopK: Int = 4
 let args = CommandLine.arguments
 if let idx = args.firstIndex(of: "--json"), idx + 1 < args.count {
     jsonOutPath = args[idx + 1]
+}
+if let idx = args.firstIndex(of: "--top-k"), idx + 1 < args.count, let v = Int(args[idx + 1]) {
+    benchTopK = v
 }
 // External-detector options shared with fcd-bench-cuda (formats in BenchInterchange.swift): `--export-frames <path>`
 // writes the suite as FCD-FRM1 and exits; `--score-pairs <path>` grades an FCD-PR01 stream under `--label <name>`.
@@ -86,8 +90,10 @@ for sc in scenarios {
             queryRadius: sc.queryRadius,
             hashStride: spec.hashStride,
             bvhStride: spec.bvhStride,
+            bvhTopK: benchTopK > 4 ? benchTopK : 0,
             meshletHighRecall: spec.meshletHighRecall,
-            fastBudget: spec.fastBudget
+            fastBudget: spec.fastBudget,
+            stTopK: benchTopK
         )
         let eng = external ? nil : try! FastCollisionEngine(device: device, mesh: mesh, config: cfg)
 

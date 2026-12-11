@@ -33,10 +33,17 @@ public struct CollisionConfig {
     public var meshletHighRecall: Bool
     /// ST-kNN: use reduced Tier-3 fast propagation budget (fewer neighbor/frontier probes for max speed).
     public var fastBudget: Bool
+    /// ST-kNN: nearest candidates kept per query (4 or 8; default 4).
+    public var stTopK: Int
 
     /// Resolved BVH8 top-K (4...16).
     public var resolvedBvhTopK: Int {
         Int(fcd_core_resolve_bvh_top_k(UInt32(max(0, bvhStride)), UInt32(max(0, bvhTopK))))
+    }
+
+    /// Resolved ST-kNN top-K (4 or 8).
+    public var resolvedStTopK: Int {
+        stTopK == 8 ? 8 : 4
     }
 
     public init(
@@ -48,7 +55,8 @@ public struct CollisionConfig {
         bvhStride: Int = 1,
         bvhTopK: Int = 0,
         meshletHighRecall: Bool = false,
-        fastBudget: Bool = false
+        fastBudget: Bool = false,
+        stTopK: Int = 4
     ) {
         self.backend = backend
         self.queryRadius = queryRadius
@@ -59,6 +67,7 @@ public struct CollisionConfig {
         self.bvhTopK = bvhTopK
         self.meshletHighRecall = meshletHighRecall
         self.fastBudget = fastBudget
+        self.stTopK = stTopK
     }
 }
 
@@ -461,10 +470,11 @@ public final class FastCollisionEngine {
         let f = mesh.faceCount
         let e = mesh.edgeCount
         let qR = normalizedConfig.queryRadius
-        // Each VT/EE query emits up to K pairs (st-knn: 4, bvh8: resolvedBvhTopK >= 4; grid-hash is exact and stops at the cap).
+        // Each VT/EE query emits up to K pairs (st-knn: resolvedStTopK, bvh8: resolvedBvhTopK >= 4; grid-hash is exact and stops at the cap).
         // Size for the larger regardless of the starting backend so a later backend
         // switch can't overflow; callers read the result via maxVtPairs / maxEePairs.
-        let topK = UInt32(normalizedConfig.resolvedBvhTopK)
+        let stK = normalizedConfig.resolvedStTopK
+        let topK = UInt32(max(normalizedConfig.resolvedBvhTopK, stK))
         self.maxVtPairs = Int(fcd_core_resolve_max_pairs(UInt32(v), UInt32(max(0, normalizedConfig.maxVtPairs)), topK))
         self.maxEePairs = Int(fcd_core_resolve_max_pairs(UInt32(e), UInt32(max(0, normalizedConfig.maxEePairs)), topK))
         // A fast swept frame can return two disjoint Top-K lists. The engine owns
@@ -473,7 +483,7 @@ public final class FastCollisionEngine {
         resultVtCapacity = normalizedConfig.maxVtPairs > 0 ? maxVtPairs : max(maxVtPairs, v * sweptK)
         resultEeCapacity = normalizedConfig.maxEePairs > 0 ? maxEePairs : max(maxEePairs, e * sweptK)
 
-        pipelines = try CollisionPipelines.load(device: device, topK: normalizedConfig.resolvedBvhTopK, swept: normalizedConfig.bvhStride > 1)
+        pipelines = try CollisionPipelines.load(device: device, topK: normalizedConfig.resolvedBvhTopK, stTopK: stK, swept: normalizedConfig.bvhStride > 1)
 
         // Static mesh buffers
         bufFaces      = Self.makeBuf(device, mesh.faces)
@@ -491,10 +501,10 @@ public final class FastCollisionEngine {
 
         bufFaceHashCount = Self.makeZeroBuf(device, Int(hb) * 2 * 4)
         bufFaceHashSlots = Self.makeZeroBuf(device, Int(hb) * 8 * 4)
-        bufVtCandA       = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * 4)))
-        bufVtCandB       = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * 4)))
-        bufEeCandA        = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, e * 4)))
-        bufEeCandB        = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, e * 4)))
+        bufVtCandA       = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * stK)))
+        bufVtCandB       = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * stK)))
+        bufEeCandA        = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, e * stK)))
+        bufEeCandB        = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, e * stK)))
         bufVtRevA         = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * 4)))
         bufVtRevB         = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, v * 4)))
         bufEeRevA         = Self.makeBuf(device, [UInt32](repeating: UInt32.max, count: max(1, e * 4)))
@@ -763,7 +773,7 @@ public final class FastCollisionEngine {
             if queryRadius != existing.lastRadius { existing.reset() }
             return existing
         }
-        let built = try MeshletKnn(device: device, mesh: mesh, queryRadius: queryRadius, highRecall: wantHigh)
+        let built = try MeshletKnn(device: device, mesh: mesh, queryRadius: queryRadius, highRecall: wantHigh, topK: pipelines.stTopK)
         meshletKnn = built
         return built
     }
@@ -774,10 +784,11 @@ public final class FastCollisionEngine {
         lastFoundEeCount = 0
         let v = mesh.vertexCount
         let e = mesh.edgeCount
-        memset(bufVtCandA.contents(), 0xFF, v * 4 * 4)
-        memset(bufVtCandB.contents(), 0xFF, v * 4 * 4)
-        memset(bufEeCandA.contents(), 0xFF, e * 4 * 4)
-        memset(bufEeCandB.contents(), 0xFF, e * 4 * 4)
+        let stK = pipelines.stTopK
+        memset(bufVtCandA.contents(), 0xFF, v * stK * 4)
+        memset(bufVtCandB.contents(), 0xFF, v * stK * 4)
+        memset(bufEeCandA.contents(), 0xFF, e * stK * 4)
+        memset(bufEeCandB.contents(), 0xFF, e * stK * 4)
         memset(bufVtRevA.contents(), 0xFF, v * 4 * 4)
         memset(bufVtRevB.contents(), 0xFF, v * 4 * 4)
         memset(bufEeRevA.contents(), 0xFF, e * 4 * 4)

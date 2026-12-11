@@ -24,13 +24,13 @@ private final class MeshletPipelines {
     }()
     private static let lock = NSLock()
 
-    static func load(device: MTLDevice) throws -> MeshletPipelines {
-        let key = "\(ObjectIdentifier(device))" as NSString
+    static func load(device: MTLDevice, topK: Int = 4) throws -> MeshletPipelines {
+        let key = "\(ObjectIdentifier(device))-\(topK)" as NSString
         if let existing = cache.object(forKey: key) { return existing }
         lock.lock()
         defer { lock.unlock() }
         if let existing = cache.object(forKey: key) { return existing }
-        let created = try MeshletPipelines(device: device)
+        let created = try MeshletPipelines(device: device, topK: topK)
         cache.setObject(created, forKey: key)
         return created
     }
@@ -38,7 +38,7 @@ private final class MeshletPipelines {
     let gatherPosCfl, buildBoxes, queryVt, reuseVt: MTLComputePipelineState
     let queryEeFast, reuseEeFast, queryEeHigh, reuseEeHigh: MTLComputePipelineState
 
-    private init(device: MTLDevice) throws {
+    private init(device: MTLDevice, topK: Int) throws {
         guard let url = Bundle.module.url(forResource: "MeshletKnn", withExtension: "metal") else {
             throw NSError(domain: "FastCollision", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Missing bundled MeshletKnn.metal"])
@@ -48,7 +48,10 @@ private final class MeshletPipelines {
             let opts = MTLCompileOptions()
             opts.languageVersion = .version3_0
             if #available(macOS 15.0, *) { opts.mathMode = .fast } else { opts.fastMathEnabled = true }
-            opts.preprocessorMacros = ["MS_HIGH_RECALL": NSNumber(value: highRecall ? 1 : 0)]
+            opts.preprocessorMacros = [
+                "MS_HIGH_RECALL": NSNumber(value: highRecall ? 1 : 0),
+                "MS_TOP_K": NSNumber(value: topK)
+            ]
             return try device.makeLibrary(source: src, options: opts)
         }
         let fastLib = try makeLib(highRecall: false)
@@ -172,11 +175,11 @@ final class MeshletKnn {
         }
     }
 
-    init(device: MTLDevice, mesh: CollisionMesh, queryRadius: Float, highRecall: Bool = false) throws {
+    init(device: MTLDevice, mesh: CollisionMesh, queryRadius: Float, highRecall: Bool = false, topK: Int = 4) throws {
         self.builtRadius = queryRadius
         self.builtHighRecall = highRecall
         self.lastRadius = queryRadius
-        self.pipelines = try MeshletPipelines.load(device: device)
+        self.pipelines = try MeshletPipelines.load(device: device, topK: topK)
 
         let v = mesh.vertexCount, f = mesh.faceCount, e = mesh.edgeCount
         self.edgeCount = e
@@ -728,10 +731,11 @@ final class MeshletKnn {
         bufMeshletBoxes32 = Self.makeZeroBuf(device, numBox32 * 384)
         bufSuperBoxes     = Self.makeZeroBuf(device, numSuper32 * 384)
         bufDoDiscFlag     = Self.makeZeroBuf(device, 32)
-        bufVtTop4SlotA    = Self.makeZeroBuf(device, max(1, totalQ) * 16)
-        bufVtTop4SlotB    = Self.makeZeroBuf(device, max(1, totalQ) * 16)
-        bufEeTop4A        = Self.makeZeroBuf(device, max(1, e) * 16)
-        bufEeTop4B        = Self.makeZeroBuf(device, max(1, e) * 16)
+        let candBytes = (topK == 8 ? 8 : 4) * 4
+        bufVtTop4SlotA    = Self.makeZeroBuf(device, max(1, totalQ) * candBytes)
+        bufVtTop4SlotB    = Self.makeZeroBuf(device, max(1, totalQ) * candBytes)
+        bufEeTop4A        = Self.makeZeroBuf(device, max(1, e) * candBytes)
+        bufEeTop4B        = Self.makeZeroBuf(device, max(1, e) * candBytes)
         bufEeRevA         = Self.makeZeroBuf(device, max(1, e) * 16)
         bufEeRevB         = Self.makeZeroBuf(device, max(1, e) * 16)
 

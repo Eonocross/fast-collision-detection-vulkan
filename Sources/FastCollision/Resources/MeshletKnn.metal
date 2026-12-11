@@ -54,6 +54,143 @@ static_assert(sizeof(MeshletTriBox4) == 48, "MeshletTriBox4 must be 48 bytes");
 static_assert(sizeof(MeshletBox32) == 384, "MeshletBox32 must be 384 bytes");
 static_assert(sizeof(MeshletVertLocalMask) == 24, "MeshletVertLocalMask must be 24 bytes");
 
+#ifndef MS_TOP_K
+#define MS_TOP_K 4
+#endif
+
+constant uint MS_CAND_STRIDE4 = (MS_TOP_K == 8) ? 2u : 1u;
+
+#if MS_TOP_K == 8
+struct Top4 {
+    uint b0, b1, b2, b3, b4, b5, b6, b7;
+    float d0, d1, d2, d3, d4, d5, d6, d7;
+    float worst;
+    uint worstIdx;
+};
+
+inline Top4 msInitTop4(float r2) {
+    return { MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID,
+             MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID,
+             r2, r2, r2, r2, r2, r2, r2, r2, r2, 0u };
+}
+
+inline void msUpdateWorst(thread Top4& t) {
+    bool r0 = t.d1 > t.d0; float m0 = r0 ? t.d1 : t.d0; uint i0 = r0 ? 1u : 0u;
+    bool r1 = t.d3 > t.d2; float m1 = r1 ? t.d3 : t.d2; uint i1 = r1 ? 3u : 2u;
+    bool r2 = t.d5 > t.d4; float m2 = r2 ? t.d5 : t.d4; uint i2 = r2 ? 5u : 4u;
+    bool r3 = t.d7 > t.d6; float m3 = r3 ? t.d7 : t.d6; uint i3 = r3 ? 7u : 6u;
+    bool r01 = m1 > m0; float m01 = r01 ? m1 : m0; uint i01 = r01 ? i1 : i0;
+    bool r23 = m3 > m2; float m23 = r23 ? m3 : m2; uint i23 = r23 ? i3 : i2;
+    bool rAll = m23 > m01;
+    t.worst = rAll ? m23 : m01;
+    t.worstIdx = rAll ? i23 : i01;
+}
+
+inline uint msLane4(uint4 v, uint k) {
+    return (k == 0u) ? v.x : ((k == 1u) ? v.y : ((k == 2u) ? v.z : v.w));
+}
+
+inline bool msTop4Contains(thread const Top4& t, uint rawId) {
+    return rawId == (t.b0 & MS_ID_MASK) || rawId == (t.b1 & MS_ID_MASK) ||
+           rawId == (t.b2 & MS_ID_MASK) || rawId == (t.b3 & MS_ID_MASK) ||
+           rawId == (t.b4 & MS_ID_MASK) || rawId == (t.b5 & MS_ID_MASK) ||
+           rawId == (t.b6 & MS_ID_MASK) || rawId == (t.b7 & MS_ID_MASK);
+}
+
+inline void msTop4Insert(thread Top4& t, uint packedId, float d2) {
+    uint w = t.worstIdx;
+    if      (w == 0u) { t.b0 = packedId; t.d0 = d2; }
+    else if (w == 1u) { t.b1 = packedId; t.d1 = d2; }
+    else if (w == 2u) { t.b2 = packedId; t.d2 = d2; }
+    else if (w == 3u) { t.b3 = packedId; t.d3 = d2; }
+    else if (w == 4u) { t.b4 = packedId; t.d4 = d2; }
+    else if (w == 5u) { t.b5 = packedId; t.d5 = d2; }
+    else if (w == 6u) { t.b6 = packedId; t.d6 = d2; }
+    else              { t.b7 = packedId; t.d7 = d2; }
+    msUpdateWorst(t);
+}
+
+inline void msTop4PromoteBest(thread Top4& t) {
+    if (t.b1 != MS_INVALID_ID && t.d1 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b1; t.d0 = t.d1; t.b1 = tb; t.d1 = td; }
+    if (t.b2 != MS_INVALID_ID && t.d2 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b2; t.d0 = t.d2; t.b2 = tb; t.d2 = td; }
+    if (t.b3 != MS_INVALID_ID && t.d3 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b3; t.d0 = t.d3; t.b3 = tb; t.d3 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b4; t.d0 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b5; t.d0 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b6; t.d0 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d0) { uint tb = t.b0; float td = t.d0; t.b0 = t.b7; t.d0 = t.d7; t.b7 = tb; t.d7 = td; }
+    msUpdateWorst(t);
+}
+
+inline void msTop4PromoteTop2(thread Top4& t) {
+    msTop4PromoteBest(t);
+    if (t.b2 != MS_INVALID_ID && t.d2 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b2; t.d1 = t.d2; t.b2 = tb; t.d2 = td; }
+    if (t.b3 != MS_INVALID_ID && t.d3 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b3; t.d1 = t.d3; t.b3 = tb; t.d3 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b4; t.d1 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b5; t.d1 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b6; t.d1 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d1) { uint tb = t.b1; float td = t.d1; t.b1 = t.b7; t.d1 = t.d7; t.b7 = tb; t.d7 = td; }
+    msUpdateWorst(t);
+}
+
+inline void msTop4PromoteTop4(thread Top4& t) {
+    msTop4PromoteTop2(t);
+    if (t.b3 != MS_INVALID_ID && t.d3 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b3; t.d2 = t.d3; t.b3 = tb; t.d3 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b4; t.d2 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b5; t.d2 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b6; t.d2 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b7; t.d2 = t.d7; t.b7 = tb; t.d7 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b4; t.d3 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b5; t.d3 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b6; t.d3 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b7; t.d3 = t.d7; t.b7 = tb; t.d7 = td; }
+    msUpdateWorst(t);
+}
+
+inline void msPromoteDiverseSlot0(thread Top4& t, float r2) {
+    msTop4PromoteTop4(t);
+    if (t.b0 != MS_INVALID_ID && (t.b0 & MS_LOCAL_BIT) != 0u) {
+        uint bestNl = 0u;
+        float bestD = r2;
+        if (t.b1 != MS_INVALID_ID && (t.b1 & MS_LOCAL_BIT) == 0u && t.d1 < bestD) { bestNl = 1u; bestD = t.d1; }
+        if (t.b2 != MS_INVALID_ID && (t.b2 & MS_LOCAL_BIT) == 0u && t.d2 < bestD) { bestNl = 2u; bestD = t.d2; }
+        if (t.b3 != MS_INVALID_ID && (t.b3 & MS_LOCAL_BIT) == 0u && t.d3 < bestD) { bestNl = 3u; bestD = t.d3; }
+        if (t.b4 != MS_INVALID_ID && (t.b4 & MS_LOCAL_BIT) == 0u && t.d4 < bestD) { bestNl = 4u; bestD = t.d4; }
+        if (t.b5 != MS_INVALID_ID && (t.b5 & MS_LOCAL_BIT) == 0u && t.d5 < bestD) { bestNl = 5u; bestD = t.d5; }
+        if (t.b6 != MS_INVALID_ID && (t.b6 & MS_LOCAL_BIT) == 0u && t.d6 < bestD) { bestNl = 6u; bestD = t.d6; }
+        if (t.b7 != MS_INVALID_ID && (t.b7 & MS_LOCAL_BIT) == 0u && t.d7 < bestD) { bestNl = 7u; bestD = t.d7; }
+        if      (bestNl == 1u) { uint tb = t.b0; t.b0 = t.b1; t.b1 = tb; float td = t.d0; t.d0 = t.d1; t.d1 = td; }
+        else if (bestNl == 2u) { uint tb = t.b0; t.b0 = t.b2; t.b2 = tb; float td = t.d0; t.d0 = t.d2; t.d2 = td; }
+        else if (bestNl == 3u) { uint tb = t.b0; t.b0 = t.b3; t.b3 = tb; float td = t.d0; t.d0 = t.d3; t.d3 = td; }
+        else if (bestNl == 4u) { uint tb = t.b0; t.b0 = t.b4; t.b4 = tb; float td = t.d0; t.d0 = t.d4; t.d4 = td; }
+        else if (bestNl == 5u) { uint tb = t.b0; t.b0 = t.b5; t.b5 = tb; float td = t.d0; t.d0 = t.d5; t.d5 = td; }
+        else if (bestNl == 6u) { uint tb = t.b0; t.b0 = t.b6; t.b6 = tb; float td = t.d0; t.d0 = t.d6; t.d6 = td; }
+        else if (bestNl == 7u) { uint tb = t.b0; t.b0 = t.b7; t.b7 = tb; float td = t.d0; t.d0 = t.d7; t.d7 = td; }
+    }
+}
+
+inline void msEmitSimdPairs8(
+    uint lane, uint cnt, uint a, uint4 lo, uint4 hi,
+    uint maxPairs, device atomic_uint* counter, device uint* outA, device uint* outB
+) {
+    uint sgTotal = simd_sum(cnt);
+    if (sgTotal == 0u) return;
+    uint sgBase = 0u;
+    if (lane == 0u) sgBase = atomic_fetch_add_explicit(counter, sgTotal, memory_order_relaxed);
+    sgBase = simd_broadcast_first(sgBase);
+    uint dst = sgBase + simd_prefix_exclusive_sum(cnt);
+    uint maxW = (dst < maxPairs) ? min(cnt, maxPairs - dst) : 0u;
+    if (maxW > 0u) { outA[dst]      = a; outB[dst]      = lo.x; }
+    if (maxW > 1u) { outA[dst + 1u] = a; outB[dst + 1u] = lo.y; }
+    if (maxW > 2u) { outA[dst + 2u] = a; outB[dst + 2u] = lo.z; }
+    if (maxW > 3u) { outA[dst + 3u] = a; outB[dst + 3u] = lo.w; }
+    if (maxW > 4u) {
+        outA[dst + 4u] = a; outB[dst + 4u] = hi.x;
+        if (maxW > 5u) { outA[dst + 5u] = a; outB[dst + 5u] = hi.y; }
+        if (maxW > 6u) { outA[dst + 6u] = a; outB[dst + 6u] = hi.z; }
+        if (maxW > 7u) { outA[dst + 7u] = a; outB[dst + 7u] = hi.w; }
+    }
+}
+#else
 struct Top4 {
     uint b0, b1, b2, b3;
     float d0, d1, d2, d3;
@@ -95,8 +232,22 @@ inline void msTop4PromoteTop2(thread Top4& t) {
 
 // Promote closest non-local entry into slot 0 (falling back to closest overall) so
 // neighbor propagation carries non-local contacts across reuse steps.
+inline void msTop4PromoteTop4(thread Top4& t) {
+    msTop4PromoteTop2(t);
+    if (t.b3 != MS_INVALID_ID && t.d3 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b3; t.d2 = t.d3; t.b3 = tb; t.d3 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b4; t.d2 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b5; t.d2 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b6; t.d2 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d2) { uint tb = t.b2; float td = t.d2; t.b2 = t.b7; t.d2 = t.d7; t.b7 = tb; t.d7 = td; }
+    if (t.b4 != MS_INVALID_ID && t.d4 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b4; t.d3 = t.d4; t.b4 = tb; t.d4 = td; }
+    if (t.b5 != MS_INVALID_ID && t.d5 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b5; t.d3 = t.d5; t.b5 = tb; t.d5 = td; }
+    if (t.b6 != MS_INVALID_ID && t.d6 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b6; t.d3 = t.d6; t.b6 = tb; t.d6 = td; }
+    if (t.b7 != MS_INVALID_ID && t.d7 < t.d3) { uint tb = t.b3; float td = t.d3; t.b3 = t.b7; t.d3 = t.d7; t.b7 = tb; t.d7 = td; }
+    msUpdateWorst(t);
+}
+
 inline void msPromoteDiverseSlot0(thread Top4& t, float r2) {
-    msTop4PromoteBest(t);
+    msTop4PromoteTop4(t);
     if (t.b0 != MS_INVALID_ID && (t.b0 & MS_LOCAL_BIT) != 0u) {
         uint bestNl = 0u;
         float bestD = r2;
@@ -108,6 +259,7 @@ inline void msPromoteDiverseSlot0(thread Top4& t, float r2) {
         else if (bestNl == 3u) { uint tb = t.b0; t.b0 = t.b3; t.b3 = tb; float td = t.d0; t.d0 = t.d3; t.d3 = td; }
     }
 }
+#endif
 
 inline void msEmitSimdPairs(
     uint lane, uint cnt, uint a0, uint b0, uint a1, uint b1, uint a2, uint b2, uint a3, uint b3,
@@ -553,6 +705,31 @@ inline void msEmitVtTop4(
     thread const Top4& top, device const uint4* meshletFaceReordVerts,
     device atomic_uint* pairCounts, device uint* vtPairV, device uint* vtPairF
 ) {
+#if MS_TOP_K == 8
+    uint4 lo = uint4(MS_INVALID_ID), hi = uint4(MS_INVALID_ID);
+    uint cnt = 0u;
+    if (doEmit) {
+        uint ids[8] = {
+            (top.b0 != MS_INVALID_ID) ? (top.b0 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b1 != MS_INVALID_ID) ? (top.b1 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b2 != MS_INVALID_ID) ? (top.b2 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b3 != MS_INVALID_ID) ? (top.b3 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b4 != MS_INVALID_ID) ? (top.b4 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b5 != MS_INVALID_ID) ? (top.b5 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b6 != MS_INVALID_ID) ? (top.b6 & MS_ID_MASK) : MS_INVALID_ID,
+            (top.b7 != MS_INVALID_ID) ? (top.b7 & MS_ID_MASK) : MS_INVALID_ID
+        };
+        for (uint k = 0u; k < 8u; k++) {
+            uint f = (ids[k] < maxSlot) ? meshletFaceReordVerts[ids[k]].w : MS_INVALID_ID;
+            if (f < faceCount) {
+                if (cnt < 4u) lo[cnt] = f;
+                else          hi[cnt - 4u] = f;
+                cnt++;
+            }
+        }
+    }
+    msEmitSimdPairs8(lane, cnt, origV, lo, hi, maxVtPairs, &pairCounts[0], vtPairV, vtPairF);
+#else
     uint e0 = MS_INVALID_ID, e1 = MS_INVALID_ID, e2 = MS_INVALID_ID, e3 = MS_INVALID_ID, cnt = 0u;
     if (doEmit) {
         uint ids[4] = {
@@ -571,6 +748,7 @@ inline void msEmitVtTop4(
     }
     msEmitSimdPairs(lane, cnt, origV, e0, origV, e1, origV, e2, origV, e3,
                     maxVtPairs, &pairCounts[0], vtPairV, vtPairF);
+#endif
 }
 
 // ============================================================================
@@ -626,7 +804,12 @@ kernel void ms_query_vt(
     if (slotActive && !isVirt) prevPos4[myRv] = float4(myP, 0.0f);
     bool active = slotActive && !msNonFinite3(myP);
     if (!simd_any(active)) {
-        if (slotActive) vtTop4Out[myRv] = uint4(MS_INVALID_ID);
+        if (slotActive) {
+            vtTop4Out[myRv * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+            vtTop4Out[myRv * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
+        }
         return;
     }
 
@@ -646,13 +829,22 @@ kernel void ms_query_vt(
         bool adjLoaded = false;
         MeshletDirectNeighbors myAdj0;
         if (active) {
-            uint4 prev = vtTop4In[myRv];
+            uint4 prev = vtTop4In[myRv * MS_CAND_STRIDE4];
             prevX = prev.x & MS_ID_MASK;
             if (prevX < maxSlot) {
                 for (uint k = 0u; k < 4u; k++) {
                     msTestVtFace(isVirt, false, myU0, myU1, myP, adjLoaded, myAdj0, reordVertAdj8,
                                  msLane4(prev, k) & MS_ID_MASK, maxSlot, u.faceCount, meshletFaceReordVerts, pos4, top);
                 }
+#if MS_TOP_K == 8
+                uint4 prevHi = vtTop4In[myRv * 2u + 1u];
+                if (any(prevHi != uint4(MS_INVALID_ID))) {
+                    for (uint k = 0u; k < 4u; k++) {
+                        msTestVtFace(isVirt, false, myU0, myU1, myP, adjLoaded, myAdj0, reordVertAdj8,
+                                     msLane4(prevHi, k) & MS_ID_MASK, maxSlot, u.faceCount, meshletFaceReordVerts, pos4, top);
+                    }
+                }
+#endif
             }
         }
         uint nbr1 = simd_shuffle_xor(prevX, 1), nbr4 = simd_shuffle_xor(prevX, 4);
@@ -740,6 +932,23 @@ kernel void ms_query_vt(
 
     uint origV = 0u;
     if (active) {
+#if MS_TOP_K == 8
+        if (top.d0 < MS_CREASE_R2 || top.d1 < MS_CREASE_R2 || top.d2 < MS_CREASE_R2 || top.d3 < MS_CREASE_R2 ||
+            top.d4 < MS_CREASE_R2 || top.d5 < MS_CREASE_R2 || top.d6 < MS_CREASE_R2 || top.d7 < MS_CREASE_R2) {
+            MeshletDirectNeighbors adj0 = reordVertAdj8[myU0];
+            msTagLocalSlot(top.b0, top.d0, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b1, top.d1, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b2, top.d2, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b3, top.d3, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b4, top.d4, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b5, top.d5, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b6, top.d6, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+            msTagLocalSlot(top.b7, top.d7, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
+        }
+        msPromoteDiverseSlot0(top, r2);
+        vtTop4Out[myRv * 2u] = uint4(top.b0, top.b1, top.b2, top.b3);
+        vtTop4Out[myRv * 2u + 1u] = uint4(top.b4, top.b5, top.b6, top.b7);
+#else
         if (top.d0 < MS_CREASE_R2 || top.d1 < MS_CREASE_R2 || top.d2 < MS_CREASE_R2 || top.d3 < MS_CREASE_R2) {
             MeshletDirectNeighbors adj0 = reordVertAdj8[myU0];
             msTagLocalSlot(top.b0, top.d0, maxSlot, isVirt, myU1, adj0, meshletFaceReordVerts, reordVertAdj8);
@@ -749,9 +958,13 @@ kernel void ms_query_vt(
         }
         msPromoteDiverseSlot0(top, r2);
         vtTop4Out[myRv] = uint4(top.b0, top.b1, top.b2, top.b3);
+#endif
         if (!isVirt) origV = reordToOrigV[myRv];
     } else if (slotActive) {
-        vtTop4Out[myRv] = uint4(MS_INVALID_ID);
+        vtTop4Out[myRv * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+        vtTop4Out[myRv * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
     }
 
     msEmitVtTop4(active && !isVirt, origV, lane, maxSlot, u.faceCount, u.maxVtPairs,
@@ -803,7 +1016,7 @@ kernel void ms_reuse_vt(
     uint maxSlot = u.meshletCount * 32u;
     bool active = (rv < u.totalQueryCount);
     bool isVirt = (rv >= u.vertexCount);
-    uint4 own = active ? vtTop4In[rv] : uint4(MS_INVALID_ID);
+    uint4 own = active ? vtTop4In[rv * MS_CAND_STRIDE4] : uint4(MS_INVALID_ID);
     uint own0Id = (own.x != MS_INVALID_ID) ? (own.x & MS_ID_MASK) : MS_INVALID_ID;
     uint simdN1 = simd_shuffle_xor(own0Id, 1);
     uint simdN2 = simd_shuffle_xor(own0Id, 2);
@@ -824,7 +1037,7 @@ kernel void ms_reuse_vt(
             for (uint tk = 0u; tk < 8u && !hasSeed; tk++) {
                 uint nb = (tk < 4u) ? msLane4(myAdj.first, tk) : msLane4(myAdj.second, tk - 4u);
                 if (nb >= u.vertexCount) break;
-                if ((vtTop4In[nb].x & MS_ID_MASK) < maxSlot) hasSeed = true;
+                if ((vtTop4In[nb * MS_CAND_STRIDE4].x & MS_ID_MASK) < maxSlot) hasSeed = true;
             }
         } else {
             uint4 vs = virtSampleInfo[rv - u.vertexCount];
@@ -833,23 +1046,35 @@ kernel void ms_reuse_vt(
             wingSv = vs.w;
             if (!hasSeed) {
                 hasSeed = (simdN2 < maxSlot) ||
-                          ((vtTop4In[u0].x & MS_ID_MASK) < maxSlot) ||
-                          ((vtTop4In[u1].x & MS_ID_MASK) < maxSlot) ||
-                          (wingSv < u.totalQueryCount && (vtTop4In[wingSv].x & MS_ID_MASK) < maxSlot);
+                          ((vtTop4In[u0 * MS_CAND_STRIDE4].x & MS_ID_MASK) < maxSlot) ||
+                          ((vtTop4In[u1 * MS_CAND_STRIDE4].x & MS_ID_MASK) < maxSlot) ||
+                          (wingSv < u.totalQueryCount && (vtTop4In[wingSv * MS_CAND_STRIDE4].x & MS_ID_MASK) < maxSlot);
             }
         }
 
         if (!hasSeed) {
-            vtTop4Out[rv] = uint4(MS_INVALID_ID);
+            vtTop4Out[rv * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+            vtTop4Out[rv * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
         } else {
             float3 myP = pos4[rv].xyz;
 
-            // 1) Own previous top-4
+            // 1) Own previous top-K
             if (own0Id < maxSlot) {
                 for (uint k = 0u; k < 4u; k++) {
                     msReverifyOwnFace(msLane4(own, k), u0, u1, isVirt, myP, maxSlot, u.faceCount,
                                       meshletFaceReordVerts, pos4, top);
                 }
+#if MS_TOP_K == 8
+                uint4 ownHi = vtTop4In[rv * 2u + 1u];
+                if (any(ownHi != uint4(MS_INVALID_ID))) {
+                    for (uint k = 0u; k < 4u; k++) {
+                        msReverifyOwnFace(msLane4(ownHi, k), u0, u1, isVirt, myP, maxSlot, u.faceCount,
+                                          meshletFaceReordVerts, pos4, top);
+                    }
+                }
+#endif
             }
 
             // 2) Spatial + topological neighbor seed propagation
@@ -864,17 +1089,17 @@ kernel void ms_reuse_vt(
                         uint tk = k - 2u;
                         uint nb = (tk < 4u) ? msLane4(myAdj.first, tk) : msLane4(myAdj.second, tk - 4u);
                         if (nb >= u.vertexCount) break;
-                        ns = vtTop4In[nb].x & MS_ID_MASK;
+                        ns = vtTop4In[nb * MS_CAND_STRIDE4].x & MS_ID_MASK;
                     }
                 } else {
                     if (k == 0u) ns = simdN1;
                     else if (k == 1u) ns = simdN2;
                     else if (k == 2u) ns = simdN4;
-                    else if (k == 3u) ns = vtTop4In[u0].x & MS_ID_MASK;
-                    else if (k == 4u) ns = vtTop4In[u0].y & MS_ID_MASK;
-                    else if (k == 5u) ns = vtTop4In[u1].x & MS_ID_MASK;
-                    else if (k == 6u) ns = vtTop4In[u1].y & MS_ID_MASK;
-                    else ns = (wingSv < u.totalQueryCount) ? (vtTop4In[wingSv].x & MS_ID_MASK) : MS_INVALID_ID;
+                    else if (k == 3u) ns = vtTop4In[u0 * MS_CAND_STRIDE4].x & MS_ID_MASK;
+                    else if (k == 4u) ns = vtTop4In[u0 * MS_CAND_STRIDE4].y & MS_ID_MASK;
+                    else if (k == 5u) ns = vtTop4In[u1 * MS_CAND_STRIDE4].x & MS_ID_MASK;
+                    else if (k == 6u) ns = vtTop4In[u1 * MS_CAND_STRIDE4].y & MS_ID_MASK;
+                    else ns = (wingSv < u.totalQueryCount) ? (vtTop4In[wingSv * MS_CAND_STRIDE4].x & MS_ID_MASK) : MS_INVALID_ID;
                 }
                 if (ns < maxSlot && ns != lastNs && ns != lastNs2) {
                     msTestVtFace(isVirt, true, u0, u1, myP, adjLoaded, myAdj, reordVertAdj8,
@@ -885,7 +1110,11 @@ kernel void ms_reuse_vt(
             }
 
             // 3) 1-ring edge-adjacent face expansion around surviving seeds (+ 2-hop slot 3 on closest)
+#if MS_TOP_K == 8
+            msTop4PromoteTop4(top);
+#else
             msTop4PromoteBest(top);
+#endif
             uint4 surv = uint4(
                 (top.b0 != MS_INVALID_ID) ? (top.b0 & MS_ID_MASK) : MS_INVALID_ID,
                 (top.b1 != MS_INVALID_ID) ? (top.b1 & MS_ID_MASK) : MS_INVALID_ID,
@@ -906,7 +1135,10 @@ kernel void ms_reuse_vt(
             }
 
             msPromoteDiverseSlot0(top, u.queryRadiusSq);
-            vtTop4Out[rv] = uint4(top.b0, top.b1, top.b2, top.b3);
+            vtTop4Out[rv * MS_CAND_STRIDE4] = uint4(top.b0, top.b1, top.b2, top.b3);
+#if MS_TOP_K == 8
+            vtTop4Out[rv * 2u + 1u] = uint4(top.b4, top.b5, top.b6, top.b7);
+#endif
             if (!isVirt) { origV = reordToOrigV[rv]; doEmit = true; }
         }
     }
@@ -942,7 +1174,7 @@ inline bool msHasVirtSeed(uint vCnt, uint vBase, uint totalQueryCount, uint maxS
     uint lim = min(vCnt, 32u);
     for (uint vi = 0u; vi < lim; vi++) {
         uint sv = vBase + vi;
-        if (sv < totalQueryCount && (vtTop4Slot[sv].x & MS_ID_MASK) < maxSlot) return true;
+        if (sv < totalQueryCount && (vtTop4Slot[sv * MS_CAND_STRIDE4].x & MS_ID_MASK) < maxSlot) return true;
     }
     return false;
 }
@@ -1073,7 +1305,7 @@ inline void msPullEdgeNeighbors(
             ne = (k < 4u) ? msLane4(a0, k) : msLane4(a1, (((stepIdx & 1u) << 1u) + (k - 4u)) & 3u);
         }
         if (ne >= edgeCount) continue;
-        uint4 nOwn = eeTop4In[ne];
+        uint4 nOwn = eeTop4In[ne * MS_CAND_STRIDE4];
         if (nOwn.x == MS_INVALID_ID) continue;
         uint c0 = nOwn.x & MS_ID_MASK;
         if (c0 != lastCand) {
@@ -1151,6 +1383,24 @@ inline void msEmitEeTop4(
     device const uint4* reordEdgeInfo, device atomic_uint* pairCounts,
     device uint* eePair0, device uint* eePair1
 ) {
+#if MS_TOP_K == 8
+    uint4 lo = uint4(MS_INVALID_ID), hi = uint4(MS_INVALID_ID);
+    uint cnt = 0u;
+    if (doEmit) {
+        uint ids[8] = { top.b0, top.b1, top.b2, top.b3, top.b4, top.b5, top.b6, top.b7 };
+        for (uint k = 0u; k < 8u; k++) {
+            if (ids[k] != MS_INVALID_ID) {
+                uint o = reordEdgeInfo[ids[k] & MS_ID_MASK].z;
+                if (o > origE) {
+                    if (cnt < 4u) lo[cnt] = o;
+                    else          hi[cnt - 4u] = o;
+                    cnt++;
+                }
+            }
+        }
+    }
+    msEmitSimdPairs8(lane, cnt, origE, lo, hi, maxEePairs, &pairCounts[1], eePair0, eePair1);
+#else
     uint eB0 = MS_INVALID_ID, eB1 = MS_INVALID_ID, eB2 = MS_INVALID_ID, eB3 = MS_INVALID_ID, cnt = 0u;
     if (doEmit) {
         uint ids[4] = { top.b0, top.b1, top.b2, top.b3 };
@@ -1166,6 +1416,7 @@ inline void msEmitEeTop4(
     }
     msEmitSimdPairs(lane, cnt, origE, eB0, origE, eB1, origE, eB2, origE, eB3,
                     maxEePairs, &pairCounts[1], eePair0, eePair1);
+#endif
 }
 
 // ============================================================================
@@ -1217,14 +1468,17 @@ kernel void ms_query_ee(
         uint vBase = u.vertexCount + (eInfo.w >> 8u);
         if (u0 < u.vertexCount && u1 < u.vertexCount) {
             uint maxSlot = u.meshletCount * 32u;
-            uint4 vt0 = vtTop4Slot[u0] & MS_ID_MASK, vt1 = vtTop4Slot[u1] & MS_ID_MASK;
-            uint4 own = eeTop4In[re];
+            uint4 vt0 = vtTop4Slot[u0 * MS_CAND_STRIDE4] & MS_ID_MASK, vt1 = vtTop4Slot[u1 * MS_CAND_STRIDE4] & MS_ID_MASK;
+            uint4 own = eeTop4In[re * MS_CAND_STRIDE4];
             bool hasRev = false;
             uint4 rev = msConsumeRev(readRev, re, eeRevIn, hasRev);
             bool hasVirt = (vCnt > 0u) && msHasVirtSeed(vCnt, vBase, u.totalQueryCount, maxSlot, vtTop4Slot);
 
             if (vt0.x >= maxSlot && vt1.x >= maxSlot && own.x == MS_INVALID_ID && !hasRev && !hasVirt) {
-                eeTop4Out[re] = uint4(MS_INVALID_ID);
+                eeTop4Out[re * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+                eeTop4Out[re * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
             } else {
                 QueryEdge qe = msLoadQueryEdge(re, origE, u0, u1, pos4);
                 float r2 = u.queryRadiusSq;
@@ -1236,6 +1490,12 @@ kernel void ms_query_ee(
                 uint revSlot = ((re * 2654435761u) + u.stepIdx) & 3u;
 
                 msReverifyOwnEdges(own, qe, u.edgeCount, u.vertexCount, reordEdgeInfo, pos4, top);
+#if MS_TOP_K == 8
+                uint4 ownHi = eeTop4In[re * 2u + 1u];
+                if (any(ownHi != uint4(MS_INVALID_ID))) {
+                    msReverifyOwnEdges(ownHi, qe, u.edgeCount, u.vertexCount, reordEdgeInfo, pos4, top);
+                }
+#endif
                 if (hasRev) msTestEeQuad(rev, 4u, qe, u.edgeCount, u.vertexCount, 0.0f, 0u, false, reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
 #if MS_HIGH_RECALL
                 msPullEdgeNeighbors(re, 6u, u.stepIdx, true, qe, u.edgeCount, u.vertexCount, reordEdgeAdj4, reordEdgeAdjExtra4, eeTop4In, reordEdgeInfo, pos4, reordVertAdj8, top);
@@ -1249,7 +1509,7 @@ kernel void ms_query_ee(
                     if (qi >= 2u) {
                         uint sv = vBase + (qi - 2u);
                         if (sv >= u.totalQueryCount) break;
-                        vts = vtTop4Slot[sv] & MS_ID_MASK;
+                        vts = vtTop4Slot[sv * MS_CAND_STRIDE4] & MS_ID_MASK;
                     }
                     for (uint fj = 0u; fj < 4u; fj++) {
                         uint fSlot = msLane4(vts, fj);
@@ -1292,11 +1552,17 @@ kernel void ms_query_ee(
                                   reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
 #endif
                 msTop4PromoteBest(top);
-                eeTop4Out[re] = uint4(top.b0, top.b1, top.b2, top.b3);
+                eeTop4Out[re * MS_CAND_STRIDE4] = uint4(top.b0, top.b1, top.b2, top.b3);
+#if MS_TOP_K == 8
+                eeTop4Out[re * 2u + 1u] = uint4(top.b4, top.b5, top.b6, top.b7);
+#endif
                 doEmit = true;
             }
         } else {
-            eeTop4Out[re] = uint4(MS_INVALID_ID);
+            eeTop4Out[re * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+            eeTop4Out[re * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
         }
     }
 
@@ -1339,7 +1605,7 @@ kernel void ms_reuse_ee(
 #endif
 
     bool active = (re < u.edgeCount);
-    uint4 own = active ? eeTop4In[re] : uint4(MS_INVALID_ID);
+    uint4 own = active ? eeTop4In[re * MS_CAND_STRIDE4] : uint4(MS_INVALID_ID);
     uint own0Id = (own.x != MS_INVALID_ID) ? (own.x & MS_ID_MASK) : MS_INVALID_ID;
     uint simdN1 = simd_shuffle_xor(own0Id, 1);
 
@@ -1356,8 +1622,8 @@ kernel void ms_reuse_ee(
             bool hasRev = false;
             uint4 rev = msConsumeRev(readRev, re, eeRevIn, hasRev);
             uint maxSlot = u.meshletCount * 32u;
-            uint4 vt0 = vtTop4Slot[u0] & MS_ID_MASK;
-            uint4 vt1 = vtTop4Slot[u1] & MS_ID_MASK;
+            uint4 vt0 = vtTop4Slot[u0 * MS_CAND_STRIDE4] & MS_ID_MASK;
+            uint4 vt1 = vtTop4Slot[u1 * MS_CAND_STRIDE4] & MS_ID_MASK;
             uint vt0x = vt0.x, vt1x = vt1.x;
             uint4 fe0 = (vt0x < maxSlot) ? meshletFaceReordEdges4[vt0x] : uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, 0u);
             uint4 fe1 = (vt1x < maxSlot && vt1x != vt0x) ? meshletFaceReordEdges4[vt1x] : uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, 0u);
@@ -1396,7 +1662,10 @@ kernel void ms_reuse_ee(
                     if (vt1x < maxSlot && vt1x != vt0x) msTestEeQuad(fe1, 3u, qe, u.edgeCount, u.vertexCount, u.queryRadiusSq, revSlot + 1u, true, reordEdgeInfo, pos4, reordVertAdj8, eeRevOut, top);
                 }
 #endif
-                eeTop4Out[re] = uint4(MS_INVALID_ID);
+                eeTop4Out[re * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+                eeTop4Out[re * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
             } else {
                 QueryEdge qe = msLoadQueryEdge(re, origE, u0, u1, pos4);
                 float r2 = u.queryRadiusSq;
@@ -1405,6 +1674,12 @@ kernel void ms_reuse_ee(
 #endif
 
                 msReverifyOwnEdges(own, qe, u.edgeCount, u.vertexCount, reordEdgeInfo, pos4, top);
+#if MS_TOP_K == 8
+                uint4 ownHi = eeTop4In[re * 2u + 1u];
+                if (any(ownHi != uint4(MS_INVALID_ID))) {
+                    msReverifyOwnEdges(ownHi, qe, u.edgeCount, u.vertexCount, reordEdgeInfo, pos4, top);
+                }
+#endif
                 if (hasRev) msTestEeQuad(rev, 4u, qe, u.edgeCount, u.vertexCount, 0.0f, 0u, false, reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
 
                 // Fast reuse consumes all four cached faces, including virtual samples.
@@ -1418,7 +1693,7 @@ kernel void ms_reuse_ee(
                     else {
                         uint sv = vBase + (qi - 2u);
                         if (sv >= u.totalQueryCount) break;
-                        vts = vtTop4Slot[sv] & MS_ID_MASK;
+                        vts = vtTop4Slot[sv * MS_CAND_STRIDE4] & MS_ID_MASK;
                     }
 #if MS_HIGH_RECALL
                     uint fLim = (qi < 2u) ? 3u : 2u;
@@ -1489,11 +1764,17 @@ kernel void ms_reuse_ee(
 #endif
 
                 msTop4PromoteBest(top);
-                eeTop4Out[re] = uint4(top.b0, top.b1, top.b2, top.b3);
+                eeTop4Out[re * MS_CAND_STRIDE4] = uint4(top.b0, top.b1, top.b2, top.b3);
+#if MS_TOP_K == 8
+                eeTop4Out[re * 2u + 1u] = uint4(top.b4, top.b5, top.b6, top.b7);
+#endif
                 doEmit = true;
             }
         } else {
-            eeTop4Out[re] = uint4(MS_INVALID_ID);
+            eeTop4Out[re * MS_CAND_STRIDE4] = uint4(MS_INVALID_ID);
+#if MS_TOP_K == 8
+            eeTop4Out[re * 2u + 1u] = uint4(MS_INVALID_ID);
+#endif
         }
     }
 

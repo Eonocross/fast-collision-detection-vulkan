@@ -189,8 +189,10 @@ static inline uint32_t fcd_core_resolve_max_pairs(
 
 static inline uint32_t fcd_core_choose_hash_buckets(uint32_t face_count, uint32_t edge_count) {
     const uint32_t target = (face_count > edge_count) ? face_count : edge_count;
+    /* The cap only bounds memory (40 B per bucket). At 65,536 buckets a 512K-vertex sheet
+     * overflowed 56% of faces out of their 8-slot buckets and lost EE recall (#141). */
     uint32_t hb = 16384u;
-    while (hb < target && hb < 65536u) hb <<= 1u;
+    while (hb < target && hb < FCD_ST_MAX_HASH_BUCKETS) hb <<= 1u;
     return hb;
 }
 

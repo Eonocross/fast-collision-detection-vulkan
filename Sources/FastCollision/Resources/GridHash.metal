@@ -602,6 +602,10 @@ kernel void grid_query_both(
                     uint h = gridHash3(cell) & u.hashMask;
                     idx = faceOffsets[h];
                     end = min(idx + faceCounts[h], u.faceEntryCap);
+                    if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                        activeMask &= (activeMask - 1u);
+                        continue;
+                    }
                     tag = gridCellTag(cell);
                     break;
                 }
@@ -622,6 +626,10 @@ kernel void grid_query_both(
                             uint h = gridHash3(cell) & u.hashMask;
                             idx = faceOffsets[h];
                             end = min(idx + faceCounts[h], u.faceEntryCap);
+                            if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                                activeMask &= (activeMask - 1u);
+                                continue;
+                            }
                             tag = gridCellTag(cell);
                             break;
                         }
@@ -717,6 +725,10 @@ kernel void grid_query_both(
                         uint h = gridHash3(cell) & u.hashMask;
                         idx = edgeOffsets[h];
                         end = min(idx + edgeCounts[h], u.edgeEntryCap);
+                        if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                            activeMask &= (activeMask - 1u);
+                            continue;
+                        }
                         tag = gridCellTag(cell);
                         break;
                     }
@@ -739,6 +751,10 @@ kernel void grid_query_both(
                                 uint h = gridHash3(cell) & u.hashMask;
                                 idx = edgeOffsets[h];
                                 end = min(idx + edgeCounts[h], u.edgeEntryCap);
+                                if (idx >= end) {  // bucket starts past the entry cap: nothing stored
+                                    activeMask &= (activeMask - 1u);
+                                    continue;
+                                }
                                 tag = gridCellTag(cell);
                                 break;
                             }

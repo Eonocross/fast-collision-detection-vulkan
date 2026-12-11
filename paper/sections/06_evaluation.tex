@@ -183,6 +183,40 @@ The baseline harnesses average GPU time over every substep, including the first 
   \end{tabular}
 \end{table*}
 
+\subsection{Rigid--Deformable Boundary Queries}
+\label{sec:rigid-deformable}
+A sliding platen, a rolling sphere and opposing jaws approach, separate from and return to a deforming solid boundary (\path{bench/rigid_deformable}, Paper RFC~\#115).
+These are prescribed trajectories on closed triangle meshes; no material model or contact solver is run.
+On an RTX~3080~Ti Laptop GPU, we score all 48 frames at two resolutions and both body orders, with three repetitions and five backend configurations: 8,640 frame/backend observations.
+The frozen oracle supplies both the global Top-4 target and an independently ranked cross-body Top-4 target, formed by filtering to different bodies before ranking.
+We report their critical subsets ($d<r/2$) separately, retain cold-start frames, and check output capacity after every detection.
+No malformed, non-oracle or truncated output pairs occur.
+
+Global recall can hide competition for the four-slot budget (Figure~\ref{fig:rigid-deformable-recall}).
+For the larger sphere scene, exact BVH8 has 100\% global critical recall but 66.93\% cross-body VT critical recall.
+Reversing body order changes its cross-body EE critical recall from 100\% to 56.47\%, while exhaustive cross-body contact counts remain unchanged.
+The targets have different denominators: this is a budget and canonical-ownership effect, not a claim that exact BVH8 misses its own global critical target in this scene.
+Across the whole benchmark, the report also retains 15 global EE critical-slot disagreements with BVH8 in platen scenes; their counts reproduce with the original frozen oracle, without relaxing its tie tolerance.
+
+In the separate timing-only confirmation, fast \STNCHash{} is $1.38$--$1.80\times$ as fast as exact BVH8 on the larger cases (6,916--10,374 vertices), but only $0.76$--$0.95\times$ on the smaller cases (1,732--2,598 vertices).
+Fast \STNCMeshlet{} spans $1.09$--$1.54\times$ on the larger cases and $0.93$--$1.01\times$ on the smaller ones.
+These are existing-backend GPU detection comparisons, including same-body searches and output writes, with six alternating-order repeats on AC power; they exclude construction, transfer and solver time.
+They must be read with the recall losses: on the larger sphere, \STNCHash{} at stride~2 reaches 98.72\% VT / 99.46\% EE aggregate global critical recall, but its worst frame is 65.69\% / 78.80\%.
+Raw counts, both timing batches, source revisions and the BVH8 pair audit accompany the benchmark.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/rigid_deformable_recall.pdf}
+  \caption{\textbf{Global and cross-body targets expose different coverage.}
+  BVH8 with $K=4$ on the 6,916-vertex rigid-sphere/deforming-block trajectory (RTX~3080~Ti Laptop).
+  Each bar is critical-slot recall summed over 48 frames and three repetitions, including frame zero, with no temporal scoring window.
+  The cross-body target filters by body before Top-4 ranking; it is not the subset of the global Top-4 target and is not the set of all critical contacts.
+  Reversing body order preserves the geometry but changes canonical EE ownership and competition for the retained slots.
+  Both body orders score 100\% on the global critical target, yet their independently ranked cross-body EE targets have different coverage and denominators.
+  The generator checks all plotted counts against the raw observations.}
+  \label{fig:rigid-deformable-recall}
+\end{figure*}
+
 \subsection{Unified Ablations, Closed-Loop Simulation \& Scaling}
 % TODO (Coalition, Paper RFC #114):
 % - Full operator ablation table on M5 & T4 (13 scenes)

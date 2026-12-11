@@ -441,97 +441,6 @@ __device__ __forceinline__ float3 msGatherQueryPos(
     return f3_fma(f3_sub(p1, p0), t, p0);
 }
 
-template<bool BRANCHLESS = true>
-__device__ __forceinline__ float msTriDistSqBounded(float3 a, float3 b, float3 c, float3 p, float r2) {
-    const float3 ap = f3_sub(p, a), ab = f3_sub(b, a), ac = f3_sub(c, a);
-    const float3 n = f3_cross(ab, ac);
-    const float nn = f3_dot(n, n);
-    if (nn <= 0.0f) {
-        float collapsedD2;
-        if (fcd_collapsed_tri_dist_sq(a, b, c, p, collapsedD2)) return collapsedD2;
-    }
-    const float dPlane = f3_dot(ap, n);
-    if (dPlane * dPlane > r2 * nn) return 1.0e20f;
-
-    if constexpr (!BRANCHLESS) {
-        const float d1 = f3_dot(ab, ap), d2 = f3_dot(ac, ap);
-        if (d1 <= 0.0f && d2 <= 0.0f) return f3_dot(ap, ap);
-        const float3 bp = f3_sub(p, b);
-        const float d3 = f3_dot(ab, bp), d4 = f3_dot(ac, bp);
-        if (d3 >= 0.0f && d4 <= d3) return f3_dot(bp, bp);
-        const float vc = d1 * d4 - d3 * d2;
-        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-            const float denom = d1 - d3;
-            const float3 diff = f3_sub(ap, f3_mul(ab, (denom != 0.0f) ? (d1 / denom) : 0.0f));
-            return f3_dot(diff, diff);
-        }
-        const float3 cp = f3_sub(p, c);
-        const float d5 = f3_dot(ab, cp), d6 = f3_dot(ac, cp);
-        if (d6 >= 0.0f && d5 <= d6) return f3_dot(cp, cp);
-        const float vb = d5 * d2 - d1 * d6;
-        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-            const float denom = d2 - d6;
-            const float3 diff = f3_sub(ap, f3_mul(ac, (denom != 0.0f) ? (d2 / denom) : 0.0f));
-            return f3_dot(diff, diff);
-        }
-        const float va = d3 * d6 - d5 * d4;
-        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-            const float denom = (d4 - d3) + (d5 - d6);
-            const float3 diff = f3_sub(bp, f3_mul(f3_sub(c, b), (denom != 0.0f) ? ((d4 - d3) / denom) : 0.0f));
-            return f3_dot(diff, diff);
-        }
-        return (nn > 0.0f) ? ((dPlane * dPlane) / nn) : f3_dot(ap, ap);
-    } else {
-        const float3 bp = f3_sub(p, b), cp = f3_sub(p, c);
-        const float d1 = f3_dot(ab, ap), d2 = f3_dot(ac, ap);
-        const float d3 = f3_dot(ab, bp), d4 = f3_dot(ac, bp);
-        const float d5 = f3_dot(ab, cp), d6 = f3_dot(ac, cp);
-        const float vc = d1 * d4 - d3 * d2;
-        const float vb = d5 * d2 - d1 * d6;
-        const float va = d3 * d6 - d5 * d4;
-        const float e43 = d4 - d3, e56 = d5 - d6;
-
-        const bool rA  = (d1 <= 0.0f) & (d2 <= 0.0f);
-        const bool rB  = (d3 >= 0.0f) & (d4 <= d3);
-        const bool rAB = (vc <= 0.0f) & (d1 >= 0.0f) & (d3 <= 0.0f);
-        const bool rC  = (d6 >= 0.0f) & (d5 <= d6);
-        const bool rAC = (vb <= 0.0f) & (d2 >= 0.0f) & (d6 <= 0.0f);
-        const bool rBC = (va <= 0.0f) & (e43 >= 0.0f) & (e56 >= 0.0f);
-        float3 orig = bp;
-        float3 dir  = f3_sub(c, b);
-        float num   = e43;
-        float den   = e43 + e56;
-        if (rAC) { orig = ap; dir = ac; num = d2; den = d2 - d6; }
-        if (rC)  { orig = cp; num = 0.0f; den = 1.0f; }
-        if (rAB) { orig = ap; dir = ab; num = d1; den = d1 - d3; }
-        if (rB)  { orig = bp; num = 0.0f; den = 1.0f; }
-        if (rA)  { orig = ap; num = 0.0f; den = 1.0f; }
-
-        const float t = (den != 0.0f) ? (num / den) : 0.0f;
-        const float3 diff = f3_fma(dir, -t, orig);
-        const float bndD2 = f3_dot(diff, diff);
-        const float intD2 = (nn > 0.0f) ? ((dPlane * dPlane) / nn) : bndD2;
-        return (rA | rB | rC | rAB | rAC | rBC) ? bndD2 : intD2;
-    }
-}
-
-__device__ __forceinline__ float msEdgeEdgeDistSqFast(
-    float3 p1, float3 d1, float a, float invA, float3 p2, float3 d2
-) {
-    const float3 r = f3_sub(p1, p2);
-    const float e = f3_dot(d2, d2);
-    const float invE = (e > 1.0e-12f) ? (1.0f / e) : 0.0f;
-    const float f = f3_dot(d2, r), c = f3_dot(d1, r), b = f3_dot(d1, d2);
-    const float3 n = f3_cross(d1, d2);
-    const float nd = f3_dot(n, n);
-    float s = (nd > 1.0e-12f * a * e) ? __saturatef(f3_dot(f3_cross(d2, r), n) / nd) : 0.0f;
-    const float tRaw = fmaf(b, s, f) * invE;
-    const float t = __saturatef(tRaw);
-    s = (tRaw <= 0.0f) ? __saturatef(-c * invA) : ((tRaw >= 1.0f) ? __saturatef((b - c) * invA) : s);
-    const float3 diff = f3_fma(d2, -t, f3_fma(d1, s, r));
-    return f3_dot(diff, diff);
-}
-
 // ============================================================================
 // Kernel 1: Gather reordered + virtual positions & evaluate CFL trigger
 // ============================================================================
@@ -709,12 +618,14 @@ __device__ __forceinline__ void msTestVtFace(
     const float3 pb = make_float3(pb4.x, pb4.y, pb4.z);
     const float3 pc = make_float3(pc4.x, pc4.y, pc4.z);
     if (reuse) {
-        const float3 fLo = f3_min(pa, f3_min(pb, pc));
-        const float3 fHi = f3_max(pa, f3_max(pb, pc));
-        const float3 gap = f3_max(f3_max(f3_sub(myP, fHi), f3_sub(fLo, myP)), make_float3(0.0f, 0.0f, 0.0f));
-        if (f3_dot(gap, gap) >= top.worst) return;
+        if (fcd_point_box_dist_sq(myP, f3_min(pa, f3_min(pb, pc)), f3_max(pa, f3_max(pb, pc))) >= top.worst) return;
     }
-    const float td2 = msTriDistSqBounded<BRANCHLESS_TRI>(pa, pb, pc, myP, top.worst);
+    float td2;
+    if constexpr (BRANCHLESS_TRI) {
+        td2 = fcd_tri_dist_sq_bounded_branchless(pa, pb, pc, myP, top.worst);
+    } else {
+        td2 = fcd_tri_dist_sq_bounded(pa, pb, pc, myP, top.worst);
+    }
     if (td2 < top.worst) {
         bool isLoc = false;
         if (reuse || td2 >= MS_CREASE_R2) {
@@ -835,7 +746,7 @@ __device__ __forceinline__ void msTestMeshletVt(
             if (isVirt && (myU1 == ra || myU1 == rb || myU1 == rc)) continue;
         }
         const float4 pa4 = __ldg(pos4 + ra), pb4 = __ldg(pos4 + rb), pc4 = __ldg(pos4 + rc);
-        const float td2 = msTriDistSqBounded(
+        const float td2 = fcd_tri_dist_sq_bounded_branchless(
             make_float3(pa4.x, pa4.y, pa4.z), make_float3(pb4.x, pb4.y, pb4.z),
             make_float3(pc4.x, pc4.y, pc4.z), myP, top.worst
         );
@@ -1249,7 +1160,7 @@ __device__ __forceinline__ void msReverifyOwnFace(
     if (u0 == ra || u0 == rb || u0 == rc) return;
     if (isVirt && (u1 == ra || u1 == rb || u1 == rc)) return;
     const float4 pa4 = __ldg(pos4 + ra), pb4 = __ldg(pos4 + rb), pc4 = __ldg(pos4 + rc);
-    const float td2 = msTriDistSqBounded(
+    const float td2 = fcd_tri_dist_sq_bounded_branchless(
         make_float3(pa4.x, pa4.y, pa4.z), make_float3(pb4.x, pb4.y, pb4.z),
         make_float3(pc4.x, pc4.y, pc4.z), myP, thresh
     );
@@ -1488,7 +1399,7 @@ __device__ __forceinline__ void msReverifyOwnEdges(
         const float4 q04 = __ldg(pos4 + oInfo.x), q14 = __ldg(pos4 + oInfo.y);
         const float3 q0 = make_float3(q04.x, q04.y, q04.z);
         const float3 q1 = make_float3(q14.x, q14.y, q14.z);
-        const float dist2 = msEdgeEdgeDistSqFast(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
+        const float dist2 = fcd_edge_dist_sq_branchless(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
         if (dist2 < thresh) msTop4Insert(top, packed, dist2);
     }
 }
@@ -1511,8 +1422,7 @@ __device__ __forceinline__ void msTestEeCand(
     const float4 q04 = __ldg(pos4 + v0), q14 = __ldg(pos4 + v1);
     const float3 q0 = make_float3(q04.x, q04.y, q04.z);
     const float3 q1 = make_float3(q14.x, q14.y, q14.z);
-    const float3 gap = f3_max(f3_max(f3_sub(qe.loP, f3_max(q0, q1)), f3_sub(f3_min(q0, q1), qe.hiP)), make_float3(0.0f, 0.0f, 0.0f));
-    const float gap2 = f3_dot(gap, gap);
+    const float gap2 = fcd_box_dist_sq(qe.loP, qe.hiP, f3_min(q0, q1), f3_max(q0, q1));
     if (!isHi) {
         if (doRevScatter && gap2 < revGateSq && eeRevOut) {
             if (qe.stableHints) {
@@ -1527,7 +1437,7 @@ __device__ __forceinline__ void msTestEeCand(
     }
     if (gap2 >= top.worst) return;
 
-    const float dist2 = msEdgeEdgeDistSqFast(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
+    const float dist2 = fcd_edge_dist_sq_branchless(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
     if (dist2 >= top.worst) return;
 
     const MeshletDirectNeighbors a0 = msLoadAdj8(reordVertAdj8, qe.u0);
@@ -1572,9 +1482,8 @@ __device__ __forceinline__ void msTestEeCreaseQuad(
         const float4 q04 = __ldg(pos4 + oInfo.x), q14 = __ldg(pos4 + oInfo.y);
         const float3 q0 = make_float3(q04.x, q04.y, q04.z);
         const float3 q1 = make_float3(q14.x, q14.y, q14.z);
-        const float3 gap = f3_max(f3_max(f3_sub(qe.loP, f3_max(q0, q1)), f3_sub(f3_min(q0, q1), qe.hiP)), make_float3(0.0f, 0.0f, 0.0f));
-        if (f3_dot(gap, gap) >= thresh) continue;
-        const float dist2 = msEdgeEdgeDistSqFast(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
+        if (fcd_box_dist_sq(qe.loP, qe.hiP, f3_min(q0, q1), f3_max(q0, q1)) >= thresh) continue;
+        const float dist2 = fcd_edge_dist_sq_branchless(qe.p0, qe.d1, qe.aLenSq, qe.invA, q0, f3_sub(q1, q0));
         if (dist2 < thresh) {
             msTop4Insert(top, oe | MS_LOCAL_BIT, dist2);
             thresh = fminf(top.worst, MS_CREASE_R2);

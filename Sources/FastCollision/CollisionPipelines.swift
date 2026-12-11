@@ -28,7 +28,7 @@ final class CollisionPipelines {
     let stTopK: Int
     let swept: Bool
 
-    private static func inlineCommonHeader(_ source: String, shaderName: String, commonSrc: String) throws -> String {
+    static func inlineCommonHeader(_ source: String, shaderName: String, commonSrc: String) throws -> String {
         let lines = source.split(separator: "\n", omittingEmptySubsequences: false)
         var out: [String] = []
         out.reserveCapacity(lines.count + 2)

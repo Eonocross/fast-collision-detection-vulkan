@@ -39,11 +39,15 @@ private final class MeshletPipelines {
     let queryEeFast, reuseEeFast, queryEeHigh, reuseEeHigh: MTLComputePipelineState
 
     private init(device: MTLDevice, topK: Int) throws {
-        guard let url = Bundle.module.url(forResource: "MeshletKnn", withExtension: "metal") else {
+        guard let commonUrl = Bundle.module.url(forResource: "fcd_gpu_common", withExtension: "h"),
+              let url = Bundle.module.url(forResource: "MeshletKnn", withExtension: "metal") else {
             throw NSError(domain: "FastCollision", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Missing bundled MeshletKnn.metal"])
+                          userInfo: [NSLocalizedDescriptionKey: "Missing bundled MeshletKnn.metal or fcd_gpu_common.h"])
         }
-        let src = try String(contentsOf: url, encoding: .utf8)
+        let commonSrc = try String(contentsOf: commonUrl, encoding: .utf8)
+        let src = try CollisionPipelines.inlineCommonHeader(
+            try String(contentsOf: url, encoding: .utf8), shaderName: "MeshletKnn.metal", commonSrc: commonSrc
+        )
         func makeLib(highRecall: Bool) throws -> MTLLibrary {
             let opts = MTLCompileOptions()
             opts.languageVersion = .version3_0
@@ -82,6 +86,10 @@ private struct MeshletParams {
     var queryRadiusSq: Float = 0
     var flagSlot: UInt32 = 0
     var stepIdx: UInt32 = 0
+    var leafTg: UInt32 = 0
+    var reuseVtTg: UInt32 = 0
+    var vtTg: UInt32 = 0
+    var eeTg: UInt32 = 0
 }
 
 private struct MeshletVertLocalMask {
@@ -113,7 +121,7 @@ final class MeshletKnn {
     private let bufVertLocalMask, bufVirtSampleInfo: MTLBuffer
 
     // Per-frame & temporal ping-pong buffers
-    private let bufPos4, bufPrevPos4, bufTriBoxes, bufMeshletBoxes32, bufSuperBoxes, bufDoDiscFlag: MTLBuffer
+    private let bufPos4, bufPrevPos4, bufTriBoxes, bufMeshletBoxes32, bufSuperBoxes, bufDoDiscFlag, bufIndirectArgs: MTLBuffer
     private let bufVtTop4SlotA, bufVtTop4SlotB, bufEeTop4A, bufEeTop4B, bufEeRevA, bufEeRevB: MTLBuffer
 
     private static func makeBuf<T>(_ device: MTLDevice, _ arr: [T]) -> MTLBuffer {
@@ -731,6 +739,7 @@ final class MeshletKnn {
         bufMeshletBoxes32 = Self.makeZeroBuf(device, numBox32 * 384)
         bufSuperBoxes     = Self.makeZeroBuf(device, numSuper32 * 384)
         bufDoDiscFlag     = Self.makeZeroBuf(device, 32)
+        bufIndirectArgs   = Self.makeZeroBuf(device, 2 * 5 * 16)
         let candBytes = (topK == 8 ? 8 : 4) * 4
         bufVtTop4SlotA    = Self.makeZeroBuf(device, max(1, totalQ) * candBytes)
         bufVtTop4SlotB    = Self.makeZeroBuf(device, max(1, totalQ) * candBytes)
@@ -745,6 +754,10 @@ final class MeshletKnn {
         params.edgeCount = UInt32(e)
         params.meshletCount = UInt32(mCount)
         params.queryClusterCount = UInt32(clusterSpans.count)
+        params.leafTg = UInt32(max(1, (mCount + 31) / 32))
+        params.reuseVtTg = UInt32(max(1, (totalQ + MeshletConfig.reuseVtTgSize - 1) / MeshletConfig.reuseVtTgSize))
+        params.vtTg = UInt32(max(1, (clusterSpans.count + MeshletConfig.vtSimdGroupsPerTg - 1) / MeshletConfig.vtSimdGroupsPerTg))
+        params.eeTg = UInt32(max(1, (e + MeshletConfig.eeTgSize - 1) / MeshletConfig.eeTgSize))
 
         reset()
     }
@@ -754,6 +767,16 @@ final class MeshletKnn {
             memset(buf.contents(), 0xFF, buf.length)
         }
         memset(bufDoDiscFlag.contents(), 0, bufDoDiscFlag.length)
+        let ind = bufIndirectArgs.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
+        // Default reuse layout (overwritten to discovery on step 0 by ms_gather_pos_cfl)
+        for s in 0..<2 {
+            let b = s * 5
+            ind[b + 0] = SIMD4<UInt32>(0, 1, 1, 0)
+            ind[b + 1] = SIMD4<UInt32>(params.reuseVtTg, 1, 1, 0)
+            ind[b + 2] = SIMD4<UInt32>(0, 1, 1, 0)
+            ind[b + 3] = SIMD4<UInt32>(params.eeTg, 1, 1, 0)
+            ind[b + 4] = SIMD4<UInt32>(0, 1, 1, 0)
+        }
         parity = 0
         stepIdx = 0
     }
@@ -796,62 +819,68 @@ final class MeshletKnn {
                                      threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
         }
 
+        let indBase = Int(params.flagSlot) * 5 * 16
+        func dispatchInd(_ pso: MTLComputePipelineState, _ bufs: [MTLBuffer], slot: Int, threads: Int) {
+            enc.setComputePipelineState(pso)
+            enc.setBytes(&params, length: MemoryLayout<MeshletParams>.stride, index: 0)
+            for (i, b) in bufs.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
+            enc.dispatchThreadgroups(indirectBuffer: bufIndirectArgs,
+                                     indirectBufferOffset: indBase + slot * 16,
+                                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+        }
+
         let vTg = max(1, (totalQueryCount + 255) / 256)
-        let leafTg = max(1, (Int(params.meshletCount) + 31) / 32)
-        let vtTg = max(1, (Int(params.queryClusterCount) + MeshletConfig.vtSimdGroupsPerTg - 1) / MeshletConfig.vtSimdGroupsPerTg)
-        let reuseVtTg = max(1, (totalQueryCount + MeshletConfig.reuseVtTgSize - 1) / MeshletConfig.reuseVtTgSize)
-        let eeTg = max(1, (edgeCount + MeshletConfig.eeTgSize - 1) / MeshletConfig.eeTgSize)
 
         // Epoch 1: Gather reordered + virtual positions and evaluate CFL displacement trigger
         dispatch(pipelines.gatherPosCfl,
-                 [bufPos, bufReordToOrigV, bufPos4, bufPrevPos4, bufDoDiscFlag, counters, bufVirtSampleInfo],
+                 [bufPos, bufReordToOrigV, bufPos4, bufPrevPos4, bufDoDiscFlag, counters, bufVirtSampleInfo, bufIndirectArgs],
                  groups: vTg, threads: 256)
         enc.memoryBarrier(scope: .buffers)
 
         // Epoch 2 (concurrent): Build leaf/SuperBox32 bounds (discovery) OR reuse VT (clean step)
-        dispatch(pipelines.buildBoxes,
-                 [bufMeshletReordVerts, bufPos4, bufSuperBoxes, bufMeshletFaceCount,
-                  bufMeshletFacesLocal, bufTriBoxes, bufMeshletBoxes32, bufDoDiscFlag],
-                 groups: leafTg, threads: 256)
-        dispatch(pipelines.reuseVt,
-                 [bufPos4, bufReordToOrigV, bufReordVertAdj8, vtIn, vtOut,
-                  bufMeshletFaceReordVerts, bufFaceAdj4, counters, vtPairV, vtPairF, bufDoDiscFlag, bufVirtSampleInfo],
-                 groups: reuseVtTg, threads: MeshletConfig.reuseVtTgSize)
+        dispatchInd(pipelines.buildBoxes,
+                    [bufMeshletReordVerts, bufPos4, bufSuperBoxes, bufMeshletFaceCount,
+                     bufMeshletFacesLocal, bufTriBoxes, bufMeshletBoxes32, bufDoDiscFlag],
+                    slot: 0, threads: 256)
+        dispatchInd(pipelines.reuseVt,
+                    [bufPos4, bufReordToOrigV, bufReordVertAdj8, vtIn, vtOut,
+                     bufMeshletFaceReordVerts, bufFaceAdj4, counters, vtPairV, vtPairF, bufDoDiscFlag, bufVirtSampleInfo],
+                    slot: 1, threads: MeshletConfig.reuseVtTgSize)
         enc.memoryBarrier(scope: .buffers)
 
         // Epoch 3 (concurrent): Discovery VT OR reuse EE (reading vtOut from Epoch 2)
-        dispatch(pipelines.queryVt,
-                 [bufPos4, bufClusterSpan, bufReordToOrigV, bufReordVertAdj8, vtIn,
-                  counters, vtPairV, vtPairF, bufTriBoxes, bufMeshletFaceReordVerts, bufVertLocalMask,
-                  bufMeshletBoxes32, bufSuperBoxes, vtOut, bufPrevPos4, bufFaceAdj4, bufDoDiscFlag, bufVirtSampleInfo],
-                 groups: vtTg, threads: MeshletConfig.vtSimdGroupsPerTg * 32)
+        dispatchInd(pipelines.queryVt,
+                    [bufPos4, bufClusterSpan, bufReordToOrigV, bufReordVertAdj8, vtIn,
+                     counters, vtPairV, vtPairF, bufTriBoxes, bufMeshletFaceReordVerts, bufVertLocalMask,
+                     bufMeshletBoxes32, bufSuperBoxes, vtOut, bufPrevPos4, bufFaceAdj4, bufDoDiscFlag, bufVirtSampleInfo],
+                    slot: 2, threads: MeshletConfig.vtSimdGroupsPerTg * 32)
         if builtHighRecall {
-            dispatch(pipelines.reuseEeHigh,
-                     [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
-                      counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
-                      bufReordEdgeAdj4, bufReordEdgeAdjExtra4, bufDoDiscFlag],
-                     groups: eeTg, threads: MeshletConfig.eeTgSize)
+            dispatchInd(pipelines.reuseEeHigh,
+                        [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
+                         counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
+                         bufReordEdgeAdj4, bufReordEdgeAdjExtra4, bufDoDiscFlag],
+                        slot: 3, threads: MeshletConfig.eeTgSize)
         } else {
-            dispatch(pipelines.reuseEeFast,
-                     [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
-                      counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, bufReordEdgeAdj4, bufDoDiscFlag],
-                     groups: eeTg, threads: MeshletConfig.eeTgSize)
+            dispatchInd(pipelines.reuseEeFast,
+                        [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
+                         counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, bufReordEdgeAdj4, bufDoDiscFlag],
+                        slot: 3, threads: MeshletConfig.eeTgSize)
         }
         enc.memoryBarrier(scope: .buffers)
 
-        // Epoch 4: Discovery EE (early-out on clean reuse steps)
+        // Epoch 4: Discovery EE (0 threadgroups on clean reuse steps)
         if builtHighRecall {
-            dispatch(pipelines.queryEeHigh,
-                     [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
-                      counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
-                      bufReordEdgeAdj4, bufReordEdgeAdjExtra4, bufDoDiscFlag, bufReordEdgeHop4, bufReordEdgeCrease4],
-                     groups: eeTg, threads: MeshletConfig.eeTgSize)
+            dispatchInd(pipelines.queryEeHigh,
+                        [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
+                         counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
+                         bufReordEdgeAdj4, bufReordEdgeAdjExtra4, bufDoDiscFlag, bufReordEdgeHop4, bufReordEdgeCrease4],
+                        slot: 4, threads: MeshletConfig.eeTgSize)
         } else {
-            dispatch(pipelines.queryEeFast,
-                     [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
-                      counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
-                      bufReordEdgeAdj4, bufDoDiscFlag, bufReordEdgeHop4],
-                     groups: eeTg, threads: MeshletConfig.eeTgSize)
+            dispatchInd(pipelines.queryEeFast,
+                        [bufPos4, bufReordEdgeInfo, vtOut, bufMeshletFaceReordEdges, bufReordVertAdj8,
+                         counters, eePair0, eePair1, eeIn, eeOut, eeRevIn, eeRevOut,
+                         bufReordEdgeAdj4, bufDoDiscFlag, bufReordEdgeHop4],
+                        slot: 4, threads: MeshletConfig.eeTgSize)
         }
     }
 }

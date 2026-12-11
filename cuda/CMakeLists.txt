@@ -114,8 +114,32 @@ target_compile_options(fcd-bench-failure-modes PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/O2>
 )
 
+add_executable(fcd-bench-rigid-deformable
+    bench/rigid_deformable.cpp
+    ../core/src/collision_mesh.cpp
+)
+target_include_directories(fcd-bench-rigid-deformable PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/src
+)
+target_link_libraries(fcd-bench-rigid-deformable PRIVATE FastCollisionCUDA)
+target_compile_options(fcd-bench-rigid-deformable PRIVATE
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3>
+    $<$<CXX_COMPILER_ID:MSVC>:/O2>
+)
+
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(fcd-test-rigid-deformable
+        ../bench/rigid_deformable/test.cpp
+        ../core/src/collision_mesh.cpp
+    )
+    target_include_directories(fcd-test-rigid-deformable PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/src
+    )
+    add_test(NAME fcd-test-rigid-deformable COMMAND fcd-test-rigid-deformable)
+
     add_executable(fcd-test-core
         ../tests/test_core.cpp
         ../core/src/collision_mesh.cpp

@@ -47,6 +47,12 @@ jobs:
             -o /tmp/fcd-test-core
           /tmp/fcd-test-core
 
+      - name: Check rigid-deformable scenes and exhaustive oracle agreement
+        run: |
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Icore/include -Icore/src \
+            bench/rigid_deformable/test.cpp core/src/collision_mesh.cpp -o /tmp/fcd-test-rigid-deformable
+          /tmp/fcd-test-rigid-deformable
+
       - name: Compile-check Metal shaders (if Metal toolchain is available)
         run: |
           if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
@@ -89,3 +95,9 @@ jobs:
             tests/test_core.cpp core/src/collision_mesh.cpp core/src/fcd_core.cpp core/src/meshlet_build.cpp \
             -o /tmp/fcd-test-core
           /tmp/fcd-test-core
+
+      - name: Check rigid-deformable scenes and exhaustive oracle agreement
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icore/include -Icore/src \
+            bench/rigid_deformable/test.cpp core/src/collision_mesh.cpp -o /tmp/fcd-test-rigid-deformable
+          /tmp/fcd-test-rigid-deformable

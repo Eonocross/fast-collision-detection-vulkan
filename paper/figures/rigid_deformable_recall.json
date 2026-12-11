@@ -1,0 +1,65 @@
+{
+  "source_files": {
+    "bench/rigid_deformable/results/rtx3080ti-laptop.json": "0d0289afa3a424938134547512992dc3e20625538ee345b9d8bfcd031c957b9d",
+    "bench/rigid_deformable/results/rtx3080ti-laptop-quality.csv.gz": "ba95ccae615998a7aca04722dbc4bc401cd0d690823f3a146402949a245034d9"
+  },
+  "backend_revision": "78752e90b90d26572af417c03421430053388006",
+  "benchmark_revision": "a54fdc61c11385edfc0ac4df23a41681fc27d257",
+  "gpu": "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+  "plot_library": "matplotlib 3.11.2",
+  "scope": "BVH8 K=4, rolling sphere n=24; 48 frames x 3 repeats per body order. Slot-weighted, single-frame recall, including frame zero. Targets are ranked separately and have different denominators. Not CCD or a solver-stability measurement.",
+  "groups": [
+    {
+      "reverse_bodies": 0,
+      "rows": 144,
+      "scores": {
+        "global_vt_crit": {
+          "hit": 1762677,
+          "slots": 1762677,
+          "recall_pct": 100.0
+        },
+        "cross_vt_crit": {
+          "hit": 4287,
+          "slots": 6405,
+          "recall_pct": 66.93208430913349
+        },
+        "global_ee_crit": {
+          "hit": 5187456,
+          "slots": 5187456,
+          "recall_pct": 100.0
+        },
+        "cross_ee_crit": {
+          "hit": 5184,
+          "slots": 5184,
+          "recall_pct": 100.0
+        }
+      }
+    },
+    {
+      "reverse_bodies": 1,
+      "rows": 144,
+      "scores": {
+        "global_vt_crit": {
+          "hit": 1762677,
+          "slots": 1762677,
+          "recall_pct": 100.0
+        },
+        "cross_vt_crit": {
+          "hit": 4287,
+          "slots": 6405,
+          "recall_pct": 66.93208430913349
+        },
+        "global_ee_crit": {
+          "hit": 5191431,
+          "slots": 5191431,
+          "recall_pct": 100.0
+        },
+        "cross_ee_crit": {
+          "hit": 9993,
+          "slots": 17697,
+          "recall_pct": 56.467197830140705
+        }
+      }
+    }
+  ]
+}

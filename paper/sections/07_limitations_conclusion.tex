@@ -17,6 +17,12 @@ We probe three of these modes directly (\code{bench/failure\_modes}, NVIDIA GB10
 \emph{Emitted set.} No backend emits a pair farther than $r$ from its query and no malformed pair appears in any run; \code{bvh8} alone also reports pairs at exactly $d=r$ once $r/h=2$, because its radius test is inclusive where the oracle's $d<r$ is strict.
 % TODO (Coalition, Paper RFC #115): Expand with non-cloth dynamic proximity generalization (SPH particles / point clouds / volumetric meshes).
 
+\paragraph{Boundary-query generalization.}
+The rigid--deformable experiments in Section~\ref{sec:rigid-deformable} extend the measured domain to closed solid boundaries, but retain triangle adjacency.
+They do not establish topology-free propagation, tetrahedral-interior coverage, dynamic unsigned-distance fields, closed-loop stability or CCD.
+A global Top-$K$ budget also mixes same-body and cross-body candidates: high global recall need not imply high inter-body coverage, even for exact BVH8 with the same finite budget.
+The public API has no inter-body-only query mask, so the benchmark reports that gap instead of removing same-body work from the timing.
+
 \paragraph{Conclusion.}
 \emph{Spatio-Temporal Neighbor Caching} (\STNC{}) reframes dynamic proximity detection from a stateless per-substep spatial rebuild into a fixed-budget temporal cache refreshed by graph propagation, reverse feedback, and CFL-gated spatial discovery.
 Across 13 dynamic scenes on Metal and CUDA, \STNCHash{} and \STNCMeshlet{} achieve up to $99.9\%$ critical recall at $1.3\times$--$2.2\times$ the speed of our optimized exact FP16 BVH8, with zero invalid pairs.

@@ -177,7 +177,8 @@ Sized never to overflow (8$\times$ the default capacity, and 64$\times$ or 6.1\,
 All three rows fail the scorer on bloat.
 For Metal RT this comes from one scene: on \emph{8K Fast Flick} the oracle finds no pair in radius at three of four evaluation steps, so the bloat denominator is 1, and the other 12 scenes average 0.41$\times$.
 BVTT exceeds 2.5$\times$ even without that scene, since it emits every in-radius pair with no Top-$K$ bound and no 1-ring filter.
-We report recall only, as in \#94.
+\emph{GIPC LBVH} (\code{baselines/gipc\_lbvh})~\cite{huang2024gipc} is likewise re-scored on the canonical Suite~v3 frames on our reference Tesla~T4 (3-run median): with default buffers it runs in 398.5\,ms and overflows on \emph{32K Two-Layer Shear} and \emph{32K Single-Layer Fold} (100.0\% VT / 93.9\% EE crit); sized overflow-free (\code{--pair-capacity 16777216}) it reaches 100.0\% / 100.0\% critical and Top-4 recall in \textbf{401.5\,ms} ($\sim 71\times$ exact \code{bvh8} on the same T4, \code{Invalid == 0}, failing the scorer only on bloat at 3{,}621.6$\times$ due to \emph{8K Fast Flick}).
+We report recall only for Metal RT and BVTT, as in \#94.
 The baseline harnesses average GPU time over every substep, including the first five that \code{score.sh} skips, and for BVTT, whose first substeps are its most expensive, that window alone changes the summed time by 1.6--2.7$\times$; timing on reference hardware with the \code{score.sh} window remains open.
 
 \begin{table*}[t]
@@ -233,11 +234,9 @@ Raw counts, both timing batches, source revisions and the BVH8 pair audit accomp
 
 \subsection{Unified Ablations, Closed-Loop Simulation \& Scaling}
 % TODO (Coalition, Paper RFC #114):
-% - Full operator ablation table on M5 & T4 (13 scenes)
-% - Closed-loop validation in XPBD/IPC solvers (NeDO and Newton VBD are done, see below)
-% - K-scaling (#107) is in Sec. kscaling above; the mesh-scale sweep is at the end of this subsection
-% - Apples-to-apples Suite v3 (13-scene) external baselines: GIPC, Newton/Warp (Metal RT and BVTT recall are in Sec. baselines above; their reference-hardware timing is still open)
-\emph{In progress (see Paper RFC~\#114): unified operator ablations on Suite~v3 (13 scenes), closed-loop validation in further simulators, and Suite~v3 re-scoring of the remaining external baselines (GIPC LBVH, Newton/Warp).}
+% - Full operator ablation table on M5 & T4 (13 scenes; claimed by @Frank-ZY-Dou)
+% - Table 8 K=8 rows for STNC-Hash / STNC-Meshlet (pending A10 run)
+% - Refresh tab:pareto & pareto_frontier.pdf after final Metal/CUDA tuning settles
 
 \paragraph{Closed-loop validation (NeDO)}
 Recall against an offline oracle does not show whether the pairs an operator drops matter to a solver.
@@ -380,7 +379,7 @@ Recall barely depends on scale.
 On the shear, whose partner density stays at 74--86 in-radius pairs per vertex, every recall figure moves by at most one point from 4K to 512K, with one exception: the EE Top-4 recall of \STNCHash{}'s fast budget falls from 98.6\% at 128K to 96.8\% at 512K.
 The cause is the same 65{,}536-bucket cap, this time in \STNCHash{}'s face hash.
 At 512K the shear's faces fall into 109K hash cells, and 56\% of the faces overflow their bucket's eight slots instead of 22\%.
-With the cap lifted, the fast budget keeps 98.5\% on the RTX~3090 and runs up to 2\% faster.
+With the cap lifted, the fast budget keeps 98.5\% on the RTX~3090 and runs up to 2\% faster (the shared cap in \code{core/} was subsequently raised to $2^{22}$, recovering 98.6\% EE Top-4 and 2--13\% lower time at 512K on Tesla~T4 without affecting Suite~v3).
 On the fold, the partner density rises from 176 to 241 pairs per vertex as the sheet grows, most likely because more of the two folded halves overlap on a larger sheet; its recall shifts between 8K and 32K and then stays within 0.25 points up to 512K.
 
 Vertex order matters more than scale.

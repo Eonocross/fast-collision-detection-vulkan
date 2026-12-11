@@ -7,7 +7,7 @@ We implement two discovery-structure instantiations of \STNC{} alongside an exac
 Maintains per-primitive persistent Top-4 caches (\code{StKnn.metal}, \code{st\_knn.cu}, \code{fast\_collision\_warp.py}).
 Combines Graph-JFA neighbor propagation, an amortized face-only lossy rotating hash with deterministic reservoir overflow and surface-column wide-face filing (zero edge hash: EE derives candidates from endpoint VT faces, interior midpoint/quarter probes, and a crowded-bucket wide midpoint scan), double-buffered hash counts, bidirectional reverse feedback, and a $K-1$ best-first Wing Frontier.
 Wide-face filing follows the dominant-axis column traversal of conservative surface voxelization~\cite{schwarz2010voxelization}: one column of cells per cell of the face's projection along its normal's dominant axis, a conservative 2D overlap test per column, and the depth range its plane crosses there; we omit the two remaining projection tests, so the filed set is a slight superset.
-A single bitflag (\code{fastBudget}) specializes Tier~3 with zero ABI break.
+A single bitflag (\code{fastBudget}) specializes the fast preset with zero ABI break; keeping the $K-1$ best-first VT frontier and full VT-derived EE allows \code{fast, s=6} to clear Tier~2 ($\ge 99.5\%$ VT \& EE crit) across Metal and CUDA.
 
 \paragraph{\STNCMeshlet{} (code backend \code{meshlet-knn}).}
 Groups primitives into spatially coherent $\le 32\text{F}/\le 32\text{V}$ meshlets (\code{MeshletKnn.metal}, \code{meshlet\_knn.cu}, \code{meshlet\_knn\_warp.py}).

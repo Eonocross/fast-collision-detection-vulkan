@@ -43,7 +43,7 @@ jobs:
         run: |
           clang++ -std=c++17 -O2 -Wall -Wextra -Werror \
             -Icore/include -Icore/src -ISources/FastCollision/Resources \
-            tests/test_core.cpp core/src/collision_mesh.cpp core/src/fcd_core.cpp \
+            tests/test_core.cpp core/src/collision_mesh.cpp core/src/fcd_core.cpp core/src/meshlet_build.cpp \
             -o /tmp/fcd-test-core
           /tmp/fcd-test-core
 
@@ -86,6 +86,6 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
             -Icore/include -Icore/src -ISources/FastCollision/Resources \
-            tests/test_core.cpp core/src/collision_mesh.cpp core/src/fcd_core.cpp \
+            tests/test_core.cpp core/src/collision_mesh.cpp core/src/fcd_core.cpp core/src/meshlet_build.cpp \
             -o /tmp/fcd-test-core
           /tmp/fcd-test-core

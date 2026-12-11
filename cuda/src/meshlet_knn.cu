@@ -1,12 +1,10 @@
 #include "meshlet_knn.cuh"
 #include "meshlet_hint_priority.h"
+#include "fcd_core.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <limits>
-#include <unordered_map>
 #include <vector>
 
 namespace fcd {
@@ -31,12 +29,6 @@ namespace {
 #define MS_EE_LB
 #endif
 
-static constexpr uint32_t MS_MAX_FACES_PER_MESHLET = 32u;
-static constexpr uint32_t MS_MAX_VERTS_PER_MESHLET = 32u;
-static constexpr uint32_t MS_MAX_CLUSTER_VERTS     = 32u;
-static constexpr float    MS_CLUSTER_DIAG_MULT     = 14.0f;
-static constexpr float    MS_VIRT_THRESH_MULT      = 2.0f;
-static constexpr float    MS_VIRT_SPACE_MULT       = 2.0f;
 static constexpr uint32_t MS_VT_SG_PER_TG          = 4u;
 static constexpr uint32_t MS_REUSE_VT_TG_SIZE      = 128u;
 static constexpr uint32_t MS_EE_TG_SIZE            = 128u;
@@ -2007,113 +1999,16 @@ static T* msAllocZeroDevice(size_t count) {
 }
 
 template <typename T>
-static T* msUploadDevice(const std::vector<T>& data) {
-    T* ptr = msAllocDevice<T>(data.size());
+static T* msUploadDevice(const void* data, size_t count) {
+    T* ptr = msAllocDevice<T>(count);
     if (!ptr) return nullptr;
-    if (!data.empty()) {
-        if (cudaMemcpy(ptr, data.data(), data.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (count > 0u && data) {
+        if (cudaMemcpy(ptr, data, count * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
             cudaFree(ptr);
             return nullptr;
         }
     }
     return ptr;
-}
-
-static int bvh8LevelsFor(uint32_t count) {
-    uint32_t cur = std::max<uint32_t>(1u, (count + 7u) / 8u);
-    int lvl = 0;
-    while (true) {
-        ++lvl;
-        if (cur == 1u || lvl >= 8) return lvl;
-        cur = (cur + 7u) / 8u;
-    }
-}
-
-static void pushUnique4(uint4& out, int& cnt, uint32_t val) {
-    if (cnt >= 4) return;
-    if (cnt > 0 && out.x == val) return;
-    if (cnt > 1 && out.y == val) return;
-    if (cnt > 2 && out.z == val) return;
-    switch (cnt) {
-        case 0: out.x = val; break;
-        case 1: out.y = val; break;
-        case 2: out.z = val; break;
-        default: out.w = val; break;
-    }
-    ++cnt;
-}
-
-static inline float vec3DistSq(const Vec3f& a, const Vec3f& b) {
-    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz;
-}
-
-template <typename PosFn, typename CompFn>
-static void appendClusters(
-    std::vector<uint2>& spans,
-    uint32_t baseOffset,
-    uint32_t n,
-    float maxDiag,
-    PosFn&& posAt,
-    CompFn&& compAt
-) {
-    uint32_t off = 0u;
-    const float maxDiagSq = maxDiag * maxDiag;
-    while (off < n) {
-        const uint32_t comp0 = compAt(off);
-        uint32_t cnt = 0u;
-        Vec3f cLo{ std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };
-        Vec3f cHi{ -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), -std::numeric_limits<float>::max() };
-        while (off + cnt < n && cnt < MS_MAX_CLUSTER_VERTS) {
-            if (compAt(off + cnt) != comp0) break;
-            const Vec3f p = posAt(off + cnt);
-            const Vec3f nLo{ std::min(cLo.x, p.x), std::min(cLo.y, p.y), std::min(cLo.z, p.z) };
-            const Vec3f nHi{ std::max(cHi.x, p.x), std::max(cHi.y, p.y), std::max(cHi.z, p.z) };
-            if (maxDiag > 0.0f && cnt >= 4u && vec3DistSq(nHi, nLo) > maxDiagSq) break;
-            cLo = nLo; cHi = nHi;
-            ++cnt;
-        }
-        spans.push_back(make_uint2(baseOffset + off, cnt));
-        off += cnt;
-    }
-}
-
-static inline uint32_t popcount32(uint32_t x) {
-    x = x - ((x >> 1u) & 0x55555555u);
-    x = (x & 0x33333333u) + ((x >> 2u) & 0x33333333u);
-    return (((x + (x >> 4u)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24u;
-}
-
-static inline uint32_t ctz32(uint32_t x) {
-    if (x == 0u) return 32u;
-    uint32_t n = 0u;
-    while ((x & 1u) == 0u) { x >>= 1u; ++n; }
-    return n;
-}
-
-static MeshletVertLocalMask packTop2Mask(const std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>>& mMap) {
-    std::vector<uint32_t> keys;
-    keys.reserve(mMap.size());
-    for (const auto& kv : mMap) keys.push_back(kv.first);
-    std::sort(keys.begin(), keys.end());
-    MeshletVertLocalMask res{};
-    uint32_t c0 = 0u, c1 = 0u;
-    for (uint32_t m : keys) {
-        const auto& pr = mMap.at(m);
-        const uint32_t inc = pr.first;
-        const uint32_t ring = pr.second & ~inc;
-        const uint32_t cnt = popcount32(inc | ring);
-        if (cnt > c0) {
-            res.m1 = res.m0; c1 = c0; res.inc1 = res.inc0; res.ring1 = res.ring0;
-            res.m0 = m; c0 = cnt; res.inc0 = inc; res.ring0 = ring;
-        } else if (cnt > c1) {
-            res.m1 = m; c1 = cnt; res.inc1 = inc; res.ring1 = ring;
-        }
-    }
-    if (mMap.size() <= 2u && res.m0 != MS_INVALID_ID) {
-        res.m0 |= MS_LOCAL_BIT;
-    }
-    return res;
 }
 
 } // namespace
@@ -2405,595 +2300,49 @@ MeshletKnnCuda::MeshletKnnCuda(
     const uint32_t f = mesh.faceCount;
     const uint32_t e = mesh.edgeCount;
     impl->edgeCount = e;
-    const float maxClusterDiag = MS_CLUSTER_DIAG_MULT * queryRadius;
 
-    // 1) Rest positions, face centroids/components, and incidence
-    std::vector<Vec3f> restP(v);
-    for (uint32_t i = 0; i < v; ++i) {
-        restP[i] = { mesh.restPositions[i * 3u], mesh.restPositions[i * 3u + 1u], mesh.restPositions[i * 3u + 2u] };
+    FcdCoreMeshletData* built = fcd_core_meshlet_build(
+        mesh.restPositions.empty() ? nullptr : mesh.restPositions.data(), v,
+        mesh.faces.empty() ? nullptr : mesh.faces.data(), f,
+        mesh.edges.empty() ? nullptr : mesh.edges.data(), e,
+        mesh.faceEdges.empty() ? nullptr : mesh.faceEdges.data(),
+        mesh.vertAdj8.empty() ? nullptr : mesh.vertAdj8.data(),
+        mesh.edgeAdj8.empty() ? nullptr : mesh.edgeAdj8.data(),
+        mesh.compIds.empty() ? nullptr : mesh.compIds.data(),
+        mesh.avgEdgeLen, queryRadius, highRecall ? 1 : 0, EE_BOTH_SIDES ? 1 : 0
+    );
+    if (!built) {
+        valid = false;
+        return;
     }
-    std::vector<Vec3f> faceCent(f);
-    std::vector<uint32_t> faceComp(f);
-    std::vector<std::vector<uint32_t>> vertFaces(v);
-    std::vector<std::vector<uint32_t>> edgeOrigFaces(e);
-    for (uint32_t fi = 0; fi < f; ++fi) {
-        const uint32_t a = mesh.faces[fi * 3u], b = mesh.faces[fi * 3u + 1u], c = mesh.faces[fi * 3u + 2u];
-        faceCent[fi] = {
-            (restP[a].x + restP[b].x + restP[c].x) * (1.0f / 3.0f),
-            (restP[a].y + restP[b].y + restP[c].y) * (1.0f / 3.0f),
-            (restP[a].z + restP[b].z + restP[c].z) * (1.0f / 3.0f)
-        };
-        faceComp[fi] = mesh.compIds[a];
-        vertFaces[a].push_back(fi);
-        if (b != a) vertFaces[b].push_back(fi);
-        if (c != a && c != b) vertFaces[c].push_back(fi);
-        for (uint32_t k = 0; k < 3u; ++k) {
-            const uint32_t eid = mesh.faceEdges[fi * 3u + k];
-            if (eid != MS_INVALID_ID && eid < e && (edgeOrigFaces[eid].empty() || edgeOrigFaces[eid].back() != fi)) {
-                edgeOrigFaces[eid].push_back(fi);
-            }
-        }
-    }
-    std::vector<std::vector<uint32_t>> faceEdgeNbrs(f);
-    for (const auto& fs : edgeOrigFaces) {
-        if (fs.size() < 2u) continue;
-        for (size_t i = 0; i < fs.size(); ++i) {
-            for (size_t j = i + 1; j < fs.size(); ++j) {
-                if (fs[i] == fs[j]) continue;
-                faceEdgeNbrs[fs[i]].push_back(fs[j]);
-                faceEdgeNbrs[fs[j]].push_back(fs[i]);
-            }
-        }
-    }
-
-    // 2) Greedy component-aware meshlet growth (<= 32 faces, <= 32 vertices)
-    const auto faceSeedOrder = CollisionMesh::buildBvh8Order(faceCent, faceComp, bvh8LevelsFor(f));
-    struct RawMeshlet {
-        std::vector<uint32_t> verts;
-        std::vector<uint32_t> faces;
-        std::vector<uint32_t> localFaces;
-        Vec3f centroid;
-        uint32_t comp;
-    };
-    std::vector<RawMeshlet> rawMeshlets;
-    rawMeshlets.reserve((f + MS_MAX_FACES_PER_MESHLET - 1u) / MS_MAX_FACES_PER_MESHLET + 16u);
-    std::vector<uint8_t> faceDone(f, 0u);
-    std::vector<int32_t> vertStamp(v, -1);
-    std::vector<uint8_t> vertLocal(v, 0u);
-    std::vector<int32_t> candStamp(f, -1);
-    std::vector<int> faceUnassignedDeg(f);
-    for (uint32_t fi = 0; fi < f; ++fi) faceUnassignedDeg[fi] = static_cast<int>(faceEdgeNbrs[fi].size());
-    std::vector<uint32_t> cands; cands.reserve(128);
-    std::vector<uint32_t> nextSeeds; nextSeeds.reserve(64);
-
-    const float invAvgEdge2 = 1.0f / std::max(mesh.avgEdgeLen * mesh.avgEdgeLen, 1e-8f);
-    uint32_t seedCursor = 0u;
-    int32_t meshletId = 0;
-
-    auto addFace = [&](uint32_t fi, int32_t stamp, std::vector<uint32_t>& mVerts,
-                       std::vector<uint32_t>& mFaces, std::vector<uint32_t>& mLocal, Vec3f& centSum) {
-        faceDone[fi] = 1u;
-        for (uint32_t nf : faceEdgeNbrs[fi]) faceUnassignedDeg[nf] -= 1;
-        auto localVert = [&](uint32_t vi) -> uint32_t {
-            if (vertStamp[vi] != stamp) {
-                vertStamp[vi] = stamp;
-                vertLocal[vi] = static_cast<uint8_t>(mVerts.size());
-                mVerts.push_back(vi);
-            }
-            return static_cast<uint32_t>(vertLocal[vi]);
-        };
-        const uint32_t l0 = localVert(mesh.faces[fi * 3u]);
-        const uint32_t l1 = localVert(mesh.faces[fi * 3u + 1u]);
-        const uint32_t l2 = localVert(mesh.faces[fi * 3u + 2u]);
-        mFaces.push_back(fi);
-        mLocal.push_back(l0 | (l1 << 8u) | (l2 << 16u));
-        centSum.x += faceCent[fi].x; centSum.y += faceCent[fi].y; centSum.z += faceCent[fi].z;
-        for (uint32_t nf : faceEdgeNbrs[fi]) {
-            if (!faceDone[nf] && candStamp[nf] != stamp) {
-                candStamp[nf] = stamp;
-                cands.push_back(nf);
-            }
-        }
-    };
-
-    auto pickBestCandidate = [&](uint32_t comp, int32_t stamp, size_t mVertCount, const Vec3f& curCent,
-                                 float addW, float distW, float degW) -> int {
-        int bestIdx = -1;
-        float bestScore = std::numeric_limits<float>::max();
-        for (size_t ci = 0; ci < cands.size(); ++ci) {
-            const uint32_t cf = cands[ci];
-            if (faceDone[cf] || faceComp[cf] != comp) continue;
-            const uint32_t va = mesh.faces[cf * 3u], vb = mesh.faces[cf * 3u + 1u], vc = mesh.faces[cf * 3u + 2u];
-            size_t added = 0u;
-            if (vertStamp[va] != stamp) ++added;
-            if (vertStamp[vb] != stamp && vb != va) ++added;
-            if (vertStamp[vc] != stamp && vc != va && vc != vb) ++added;
-            if (mVertCount + added > MS_MAX_VERTS_PER_MESHLET) continue;
-            const float d2 = vec3DistSq(faceCent[cf], curCent) * invAvgEdge2;
-            const float score = static_cast<float>(added) * addW + d2 * distW + static_cast<float>(faceUnassignedDeg[cf]) * degW;
-            if (score < bestScore) { bestScore = score; bestIdx = static_cast<int>(ci); }
-        }
-        return bestIdx;
-    };
-
-    while (true) {
-        int seed = -1, bestDeg = std::numeric_limits<int>::max(), bestSeedIdx = -1;
-        for (size_t i = 0; i < nextSeeds.size(); ++i) {
-            const uint32_t s = nextSeeds[i];
-            if (!faceDone[s] && faceUnassignedDeg[s] < bestDeg) {
-                bestDeg = faceUnassignedDeg[s];
-                seed = static_cast<int>(s);
-                bestSeedIdx = static_cast<int>(i);
-            }
-        }
-        if (bestSeedIdx >= 0) {
-            nextSeeds[bestSeedIdx] = nextSeeds.back();
-            nextSeeds.pop_back();
-        } else {
-            while (seedCursor < f) {
-                const uint32_t cand = faceSeedOrder[seedCursor++];
-                if (!faceDone[cand]) { seed = static_cast<int>(cand); break; }
-            }
-        }
-        if (seed < 0) break;
-
-        const int32_t stamp = meshletId++;
-        const uint32_t comp = faceComp[seed];
-        RawMeshlet rm{};
-        rm.verts.reserve(MS_MAX_VERTS_PER_MESHLET);
-        rm.faces.reserve(MS_MAX_FACES_PER_MESHLET);
-        rm.localFaces.reserve(MS_MAX_FACES_PER_MESHLET);
-        Vec3f centSum{0.0f, 0.0f, 0.0f};
-        cands.clear();
-
-        addFace(static_cast<uint32_t>(seed), stamp, rm.verts, rm.faces, rm.localFaces, centSum);
-        while (rm.faces.size() < MS_MAX_FACES_PER_MESHLET) {
-            const float invN = 1.0f / static_cast<float>(rm.faces.size());
-            const Vec3f curCent{ centSum.x * invN, centSum.y * invN, centSum.z * invN };
-            int bestIdx = pickBestCandidate(comp, stamp, rm.verts.size(), curCent, 3.0f, 0.25f, 0.15f);
-            if (bestIdx < 0) {
-                for (uint32_t mv : rm.verts) {
-                    for (uint32_t cf : vertFaces[mv]) {
-                        if (!faceDone[cf] && candStamp[cf] != stamp && faceComp[cf] == comp) {
-                            candStamp[cf] = stamp;
-                            cands.push_back(cf);
-                        }
-                    }
-                }
-                bestIdx = pickBestCandidate(comp, stamp, rm.verts.size(), curCent, 1.5f, 0.35f, 0.0f);
-            }
-            if (bestIdx < 0) break;
-            const uint32_t chosen = cands[bestIdx];
-            cands[bestIdx] = cands.back();
-            cands.pop_back();
-            addFace(chosen, stamp, rm.verts, rm.faces, rm.localFaces, centSum);
-        }
-        nextSeeds.clear();
-        for (uint32_t cf : cands) { if (!faceDone[cf]) nextSeeds.push_back(cf); }
-        const float invN = 1.0f / static_cast<float>(rm.faces.size());
-        rm.centroid = { centSum.x * invN, centSum.y * invN, centSum.z * invN };
-        rm.comp = comp;
-        rawMeshlets.push_back(std::move(rm));
-    }
-
-    const uint32_t mCount = static_cast<uint32_t>(rawMeshlets.size());
-    std::vector<Vec3f> mCents(mCount);
-    std::vector<uint32_t> mComps(mCount);
-    for (uint32_t i = 0; i < mCount; ++i) { mCents[i] = rawMeshlets[i].centroid; mComps[i] = rawMeshlets[i].comp; }
-    const auto mOrder = CollisionMesh::buildBvh8Order(mCents, mComps, bvh8LevelsFor(mCount));
-
-    // 3) Reorder vertices per component into extent-capped clusters
-    uint32_t maxComp = 0u;
-    for (uint32_t ci : mesh.compIds) maxComp = std::max(maxComp, ci);
-    std::vector<std::vector<uint32_t>> compVerts(maxComp + 1u);
-    for (uint32_t vi = 0; vi < v; ++vi) compVerts[mesh.compIds[vi]].push_back(vi);
-
-    std::vector<uint32_t> reordToOrigV; reordToOrigV.reserve(v);
-    std::vector<uint32_t> origToReordV(v, MS_INVALID_ID);
-    std::vector<uint2> clusterSpans;
-
-    for (const auto& list : compVerts) {
-        if (list.empty()) continue;
-        const uint32_t n = static_cast<uint32_t>(list.size());
-        std::vector<Vec3f> pts(n);
-        std::vector<uint32_t> zComp(n, 0u);
-        for (uint32_t i = 0; i < n; ++i) pts[i] = restP[list[i]];
-        const auto localOrder = CollisionMesh::buildBvh8Order(pts, zComp, bvh8LevelsFor(n));
-        const uint32_t baseStart = static_cast<uint32_t>(reordToOrigV.size());
-        for (uint32_t idx : localOrder) {
-            const uint32_t ov = list[idx];
-            origToReordV[ov] = static_cast<uint32_t>(reordToOrigV.size());
-            reordToOrigV.push_back(ov);
-        }
-        appendClusters(clusterSpans, baseStart, n, maxClusterDiag,
-                       [&](uint32_t k) { return restP[reordToOrigV[baseStart + k]]; },
-                       [](uint32_t) { return 0u; });
-    }
-
-    std::vector<MeshletDirectNeighbors> reordVertAdj8(std::max<uint32_t>(1u, v), {
-        make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID),
-        make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID)
-    });
-    for (uint32_t rv = 0; rv < v; ++rv) {
-        const uint32_t ov = reordToOrigV[rv];
-        uint32_t arr[8];
-        for (uint32_t k = 0; k < 8u; ++k) {
-            const uint32_t nb = mesh.vertAdj8[ov * 8u + k];
-            arr[k] = (nb != MS_INVALID_ID) ? origToReordV[nb] : MS_INVALID_ID;
-        }
-        reordVertAdj8[rv].first  = make_uint4(arr[0], arr[1], arr[2], arr[3]);
-        reordVertAdj8[rv].second = make_uint4(arr[4], arr[5], arr[6], arr[7]);
-    }
-
-    // 4) Reorder edges spatially + identify long edges (> 2r)
-    std::vector<std::pair<uint64_t, uint32_t>> edgeSortKeys;
-    edgeSortKeys.reserve(e);
-    for (uint32_t oe = 0; oe < e; ++oe) {
-        const uint32_t r0 = origToReordV[mesh.edges[oe * 2u]];
-        const uint32_t r1 = origToReordV[mesh.edges[oe * 2u + 1u]];
-        edgeSortKeys.push_back({ (static_cast<uint64_t>(std::min(r0, r1)) << 32) | static_cast<uint64_t>(std::max(r0, r1)), oe });
-    }
-    std::sort(edgeSortKeys.begin(), edgeSortKeys.end(),
-              [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; });
-
-    std::vector<uint32_t> origToReordE(e, MS_INVALID_ID);
-    std::vector<uint4> reordEdgeInfo(std::max<uint32_t>(1u, e), make_uint4(0u, 0u, 0u, 0u));
-    const float vThreshLen = MS_VIRT_THRESH_MULT * queryRadius;
-    const float vSpaceLen = MS_VIRT_SPACE_MULT * queryRadius;
-
-    struct LongEdgeRec {
-        uint32_t re, rv0, rv1, count, comp;
-        Vec3f midpoint, p0, p1;
-    };
-    std::vector<LongEdgeRec> longRecs;
-    for (uint32_t re = 0; re < e; ++re) {
-        const uint32_t origE = edgeSortKeys[re].second;
-        origToReordE[origE] = re;
-        const uint32_t ov0 = mesh.edges[origE * 2u], ov1 = mesh.edges[origE * 2u + 1u];
-        const uint32_t rv0 = origToReordV[ov0], rv1 = origToReordV[ov1];
-        reordEdgeInfo[re] = make_uint4(rv0, rv1, origE, 0u);
-        const Vec3f& p0 = restP[ov0];
-        const Vec3f& p1 = restP[ov1];
-        const float len = std::sqrt(vec3DistSq(p0, p1));
-        if (len > vThreshLen) {
-            // Capped before the conversion: a ratio past uint32_t is undefined to convert.
-            const uint32_t k = std::min<uint32_t>(32u, std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(std::min(len / vSpaceLen, 64.0f))) - 1u));
-            longRecs.push_back({ re, rv0, rv1, k, mesh.compIds[ov0],
-                                 { (p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f, (p0.z + p1.z) * 0.5f }, p0, p1 });
-        }
-    }
-
-    // 5) Reordered edge-wing adjacency (high-recall mode also fills cold SoA second 4-entry array)
-    std::vector<uint4> reordEdgeAdj4(std::max<uint32_t>(1u, e), make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-    std::vector<uint4> reordEdgeAdjExtra4;
-    if (highRecall) reordEdgeAdjExtra4.assign(std::max<uint32_t>(1u, e), make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-    for (uint32_t re = 0; re < e; ++re) {
-        const uint32_t origE = reordEdgeInfo[re].z;
-        uint32_t arr[8] = { MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID,
-                            MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID };
-        int cnt = 0;
-        const int cap = highRecall ? 8 : 4;
-        auto pushUnique = [&](uint32_t val) {
-            if (cnt >= cap || val == re) return;
-            for (int j = 0; j < cnt; ++j) if (arr[j] == val) return;
-            arr[cnt++] = val;
-        };
-        for (uint32_t origF : edgeOrigFaces[origE]) {
-            for (uint32_t k = 0; k < 3u; ++k) {
-                const uint32_t fe = mesh.faceEdges[origF * 3u + k];
-                if (fe != MS_INVALID_ID && fe < e && fe != origE) pushUnique(origToReordE[fe]);
-            }
-        }
-        if (cnt < cap) {
-            for (uint32_t k = 0; k < 8u; ++k) {
-                const uint32_t ne = mesh.edgeAdj8[origE * 8u + k];
-                if (ne == MS_INVALID_ID || ne >= e) break;
-                pushUnique(origToReordE[ne]);
-                if (cnt >= cap) break;
-            }
-        }
-        reordEdgeAdj4[re] = make_uint4(arr[0], arr[1], arr[2], arr[3]);
-        if (highRecall) reordEdgeAdjExtra4[re] = make_uint4(arr[4], arr[5], arr[6], arr[7]);
-    }
-
-    // 6) Virtual interior query samples on long edges
-    std::vector<uint4> virtSampleInfo;
-    if (!longRecs.empty()) {
-        std::vector<Vec3f> lCents(longRecs.size());
-        std::vector<uint32_t> lComps(longRecs.size());
-        for (size_t i = 0; i < longRecs.size(); ++i) { lCents[i] = longRecs[i].midpoint; lComps[i] = longRecs[i].comp; }
-        const auto lOrder = CollisionMesh::buildBvh8Order(lCents, lComps, bvh8LevelsFor(static_cast<uint32_t>(longRecs.size())));
-        std::vector<Vec3f> virtRestPos;
-        std::vector<uint32_t> virtComp;
-        std::vector<uint32_t> virtParentRe;
-
-        for (uint32_t ordIdx : lOrder) {
-            const auto& rec = longRecs[ordIdx];
-            const uint32_t virtOff = static_cast<uint32_t>(virtSampleInfo.size());
-            reordEdgeInfo[rec.re].w = (virtOff << 8u) | rec.count;
-            for (uint32_t j = 1u; j <= rec.count; ++j) {
-                const float t = static_cast<float>(j) / static_cast<float>(rec.count + 1u);
-                uint32_t tBits = 0u;
-                std::memcpy(&tBits, &t, sizeof(uint32_t));
-                virtSampleInfo.push_back(make_uint4(rec.rv0, rec.rv1, tBits, MS_INVALID_ID));
-                virtRestPos.push_back({
-                    rec.p0.x + (rec.p1.x - rec.p0.x) * t,
-                    rec.p0.y + (rec.p1.y - rec.p0.y) * t,
-                    rec.p0.z + (rec.p1.z - rec.p0.z) * t
-                });
-                virtComp.push_back(rec.comp);
-                virtParentRe.push_back(rec.re);
-            }
-        }
-        for (size_t vi = 0; vi < virtSampleInfo.size(); ++vi) {
-            const uint4 adj = reordEdgeAdj4[virtParentRe[vi]];
-            const uint32_t adjArr[4] = { adj.x, adj.y, adj.z, adj.w };
-            for (uint32_t k = 0; k < 4u; ++k) {
-                const uint32_t we = adjArr[k];
-                if (we == MS_INVALID_ID || we >= e) continue;
-                const uint32_t wSpan = reordEdgeInfo[we].w, wCnt = wSpan & 0xFFu;
-                if (wCnt > 0u) {
-                    virtSampleInfo[vi].w = v + (wSpan >> 8u) + (wCnt >> 1u);
-                    break;
-                }
-            }
-        }
-        appendClusters(clusterSpans, v, static_cast<uint32_t>(virtSampleInfo.size()), maxClusterDiag,
-                       [&](uint32_t k) { return virtRestPos[k]; },
-                       [&](uint32_t k) { return virtComp[k]; });
-    }
-
-    const uint32_t vVirt = static_cast<uint32_t>(virtSampleInfo.size());
-    const uint32_t totalQ = v + vVirt;
+    const FcdCoreMeshletView view = fcd_core_meshlet_view(built);
+    const uint32_t mCount = view.meshlet_count;
+    const uint32_t slotCount = view.slot_count;
+    const uint32_t totalQ = view.total_query_count;
+    const uint32_t clusterCount = view.query_cluster_count;
     impl->totalQueryCount = totalQ;
 
-    // 7) Pack meshlets at stride 32 + build edge-adjacent face slots
-    const uint32_t slotCount = std::max<uint32_t>(1u, mCount) * 32u;
-    std::vector<uint32_t> meshletReordVerts(slotCount, 0u);
-    std::vector<uint32_t> meshletFaceCount(std::max<uint32_t>(1u, mCount), 0u);
-    std::vector<uint32_t> meshletFacesLocal(slotCount, 0u);
-    std::vector<uint4> meshletFaceReordVerts(slotCount, make_uint4(0u, 0u, 0u, MS_INVALID_ID));
-    std::vector<uint4> meshletFaceReordEdges(slotCount, make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, 0u));
-    std::vector<uint32_t> origToSlot(f, MS_INVALID_ID);
-
-    for (uint32_t m = 0; m < mCount; ++m) {
-        const auto& rm = rawMeshlets[mOrder[m]];
-        meshletFaceCount[m] = static_cast<uint32_t>(rm.faces.size());
-        const uint32_t base = m * 32u;
-        const uint32_t padRv = rm.verts.empty() ? 0u : origToReordV[rm.verts[0]];
-        for (uint32_t i = 0; i < 32u; ++i) {
-            meshletReordVerts[base + i] = (i < rm.verts.size()) ? origToReordV[rm.verts[i]] : padRv;
-        }
-        for (size_t fi = 0; fi < rm.faces.size(); ++fi) {
-            const uint32_t slot = base + static_cast<uint32_t>(fi);
-            const uint32_t origF = rm.faces[fi];
-            const uint32_t packed = rm.localFaces[fi];
-            origToSlot[origF] = slot;
-            meshletFacesLocal[slot] = packed;
-            meshletFaceReordVerts[slot] = make_uint4(
-                origToReordV[rm.verts[packed & 31u]],
-                origToReordV[rm.verts[(packed >> 8u) & 31u]],
-                origToReordV[rm.verts[(packed >> 16u) & 31u]],
-                origF
-            );
-            uint32_t feArr[3] = { MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID };
-            uint32_t maxOrig = 0u;
-            for (uint32_t k = 0; k < 3u; ++k) {
-                const uint32_t oe = mesh.faceEdges[origF * 3u + k];
-                if (oe != MS_INVALID_ID && oe < e) {
-                    feArr[k] = origToReordE[oe];
-                    if (oe > maxOrig) maxOrig = oe;
-                }
-            }
-            meshletFaceReordEdges[slot] = make_uint4(feArr[0], feArr[1], feArr[2], maxOrig);
-        }
-    }
-
-    std::vector<uint4> faceAdj4(slotCount, make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-    for (uint32_t m = 0; m < mCount; ++m) {
-        for (uint32_t fi = 0; fi < meshletFaceCount[m]; ++fi) {
-            const uint32_t slot = m * 32u + fi;
-            const uint32_t origF = meshletFaceReordVerts[slot].w;
-            uint4 out = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
-            int cnt = 0;
-            for (uint32_t k = 0; k < 3u; ++k) {
-                const uint32_t oe = mesh.faceEdges[origF * 3u + k];
-                if (oe == MS_INVALID_ID || oe >= e) continue;
-                for (uint32_t nf : edgeOrigFaces[oe]) {
-                    if (nf == origF) continue;
-                    const uint32_t nSlot = origToSlot[nf];
-                    if (nSlot != MS_INVALID_ID) pushUnique4(out, cnt, nSlot);
-                }
-            }
-            if (cnt < 4) {
-                const int directCnt = cnt;
-                const uint32_t dSlots[4] = { out.x, out.y, out.z, out.w };
-                for (int d = 0; d < directCnt && cnt < 4; ++d) {
-                    const uint32_t dOrigF = meshletFaceReordVerts[dSlots[d]].w;
-                    for (uint32_t nf2 : faceEdgeNbrs[dOrigF]) {
-                        if (nf2 == origF) continue;
-                        const uint32_t nSlot = origToSlot[nf2];
-                        if (nSlot != MS_INVALID_ID) {
-                            pushUnique4(out, cnt, nSlot);
-                            if (cnt >= 4) break;
-                        }
-                    }
-                }
-            }
-            faceAdj4[slot] = out;
-        }
-    }
-
-    // 8) Topological 2-ring non-1-ring edges (& 1-ring opposite-crease edges in high-recall mode)
-    std::vector<std::vector<uint32_t>> origVertEdges(v);
-    for (uint32_t oe = 0; oe < e; ++oe) {
-        origVertEdges[mesh.edges[oe * 2u]].push_back(oe);
-        origVertEdges[mesh.edges[oe * 2u + 1u]].push_back(oe);
-    }
-    std::vector<uint4> reordEdgeHop4(std::max<uint32_t>(1u, e), make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-    std::vector<uint4> reordEdgeCrease4;
-    if (highRecall) reordEdgeCrease4.assign(std::max<uint32_t>(1u, e), make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID));
-    std::vector<int32_t> vMark1(v, -1), vMark2(v, -1);
-    std::vector<uint32_t> ring1, ring2;
-    ring1.reserve(20); ring2.reserve(48);
-    std::vector<std::pair<float, uint32_t>> creaseCands;
-    creaseCands.reserve(12);
-
-    for (uint32_t re = 0; re < e; ++re) {
-        const uint32_t origE = reordEdgeInfo[re].z;
-        const int32_t stamp = static_cast<int32_t>(re);
-        const uint32_t a = mesh.edges[origE * 2u], b = mesh.edges[origE * 2u + 1u];
-        ring1.clear(); ring2.clear();
-        vMark1[a] = stamp; ring1.push_back(a);
-        if (b != a) { vMark1[b] = stamp; ring1.push_back(b); }
-        const uint32_t ends[2] = { a, b };
-        for (uint32_t u : ends) {
-            for (uint32_t k = 0; k < 8u; ++k) {
-                const uint32_t nb = mesh.vertAdj8[u * 8u + k];
-                if (nb == MS_INVALID_ID) break;
-                if (vMark1[nb] != stamp) { vMark1[nb] = stamp; ring1.push_back(nb); }
-            }
-        }
-        if (highRecall) {
-            const Vec3f eMid{ (restP[a].x + restP[b].x) * 0.5f, (restP[a].y + restP[b].y) * 0.5f, (restP[a].z + restP[b].z) * 0.5f };
-            creaseCands.clear();
-            for (uint32_t r1v : ring1) {
-                if (r1v == a || r1v == b) continue;
-                for (uint32_t candOrigE : origVertEdges[r1v]) {
-                    if (candOrigE == origE || (!EE_BOTH_SIDES && candOrigE < origE)) continue;
-                    const uint32_t ea = mesh.edges[candOrigE * 2u], eb = mesh.edges[candOrigE * 2u + 1u];
-                    if (ea == a || ea == b || eb == a || eb == b) continue;
-                    if (vMark1[ea] == stamp && vMark1[eb] == stamp) {
-                        const uint32_t reC = origToReordE[candOrigE];
-                        bool seen = false;
-                        for (const auto& item : creaseCands) if (item.second == reC) { seen = true; break; }
-                        if (!seen) {
-                            const Vec3f cMid{ (restP[ea].x + restP[eb].x) * 0.5f, (restP[ea].y + restP[eb].y) * 0.5f, (restP[ea].z + restP[eb].z) * 0.5f };
-                            creaseCands.push_back({ vec3DistSq(cMid, eMid), reC });
-                        }
-                    }
-                }
-            }
-            std::sort(creaseCands.begin(), creaseCands.end(), [](const auto& lhs, const auto& rhs) {
-                return lhs.first != rhs.first ? lhs.first < rhs.first : lhs.second < rhs.second;
-            });
-            uint4 crease = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
-            int cCnt = 0;
-            for (const auto& item : creaseCands) {
-                pushUnique4(crease, cCnt, item.second);
-                if (cCnt == 4) break;
-            }
-            reordEdgeCrease4[re] = crease;
-        }
-        for (uint32_t r1v : ring1) {
-            for (uint32_t k = 0; k < 8u; ++k) {
-                const uint32_t r2v = mesh.vertAdj8[r1v * 8u + k];
-                if (r2v == MS_INVALID_ID) break;
-                if (vMark1[r2v] != stamp && vMark2[r2v] != stamp) { vMark2[r2v] = stamp; ring2.push_back(r2v); }
-            }
-        }
-        uint4 hop = make_uint4(MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID, MS_INVALID_ID);
-        int hCnt = 0;
-        auto scanRing2 = [&](bool bothInRing2) {
-            for (uint32_t r2i : ring2) {
-                for (uint32_t candOrigE : origVertEdges[r2i]) {
-                    if (candOrigE == origE || (!EE_BOTH_SIDES && candOrigE < origE)) continue;
-                    const uint32_t ea = mesh.edges[candOrigE * 2u], eb = mesh.edges[candOrigE * 2u + 1u];
-                    if (bothInRing2 ? (vMark2[ea] != stamp || vMark2[eb] != stamp)
-                                    : (vMark1[ea] == stamp || vMark1[eb] == stamp)) continue;
-                    pushUnique4(hop, hCnt, origToReordE[candOrigE]);
-                    if (hCnt == 4) return;
-                }
-            }
-        };
-        scanRing2(true);
-        if (hCnt < 4) scanRing2(false);
-        reordEdgeHop4[re] = hop;
-    }
-
-    // 9) Top-2 local meshlets per query point with exact incident & 1-ring masks
-    std::vector<MeshletVertLocalMask> vertLocalMask(std::max<uint32_t>(1u, totalQ));
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> rvIncidentFaces(v);
-    for (uint32_t m = 0; m < mCount; ++m) {
-        for (uint32_t fi = 0; fi < meshletFaceCount[m]; ++fi) {
-            const uint4 fv = meshletFaceReordVerts[m * 32u + fi];
-            const uint32_t bit = 1u << fi;
-            rvIncidentFaces[fv.x].push_back({ m, bit });
-            if (fv.y != fv.x) rvIncidentFaces[fv.y].push_back({ m, bit });
-            if (fv.z != fv.x && fv.z != fv.y) rvIncidentFaces[fv.z].push_back({ m, bit });
-        }
-    }
-    for (uint32_t rv = 0; rv < v; ++rv) {
-        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> mMap;
-        for (const auto& pr : rvIncidentFaces[rv]) mMap[pr.first].first |= pr.second;
-        const uint32_t adjArr[8] = {
-            reordVertAdj8[rv].first.x, reordVertAdj8[rv].first.y, reordVertAdj8[rv].first.z, reordVertAdj8[rv].first.w,
-            reordVertAdj8[rv].second.x, reordVertAdj8[rv].second.y, reordVertAdj8[rv].second.z, reordVertAdj8[rv].second.w
-        };
-        for (uint32_t k = 0; k < 8u; ++k) {
-            const uint32_t nb = adjArr[k];
-            if (nb == MS_INVALID_ID || nb >= v) break;
-            for (const auto& pr : rvIncidentFaces[nb]) mMap[pr.first].second |= pr.second;
-        }
-        vertLocalMask[rv] = packTop2Mask(mMap);
-    }
-    if (vVirt > 0u) {
-        std::vector<int32_t> r1Mark(v, -1);
-        std::vector<uint32_t> r1List; r1List.reserve(16);
-        for (uint32_t vi = 0; vi < vVirt; ++vi) {
-            const uint4 vs = virtSampleInfo[vi];
-            const uint32_t u0 = vs.x, u1 = vs.y;
-            const int32_t stamp = static_cast<int32_t>(vi);
-            r1List.clear();
-            const uint32_t ends[2] = { u0, u1 };
-            for (uint32_t u : ends) {
-                const uint32_t adjArr[8] = {
-                    reordVertAdj8[u].first.x, reordVertAdj8[u].first.y, reordVertAdj8[u].first.z, reordVertAdj8[u].first.w,
-                    reordVertAdj8[u].second.x, reordVertAdj8[u].second.y, reordVertAdj8[u].second.z, reordVertAdj8[u].second.w
-                };
-                for (uint32_t k = 0; k < 8u; ++k) {
-                    const uint32_t nb = adjArr[k];
-                    if (nb == MS_INVALID_ID || nb >= v) break;
-                    if (nb != u0 && nb != u1 && r1Mark[nb] != stamp) { r1Mark[nb] = stamp; r1List.push_back(nb); }
-                }
-            }
-            std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> mMap;
-            for (uint32_t u : ends) {
-                for (const auto& pr : rvIncidentFaces[u]) mMap[pr.first].first |= pr.second;
-            }
-            for (uint32_t nbi : r1List) {
-                for (const auto& pr : rvIncidentFaces[nbi]) {
-                    const uint4 fv = meshletFaceReordVerts[pr.first * 32u + ctz32(pr.second)];
-                    if (fv.x == u0 || fv.x == u1 || fv.y == u0 || fv.y == u1 || fv.z == u0 || fv.z == u1) continue;
-                    const int c = (fv.x < v && r1Mark[fv.x] == stamp ? 1 : 0)
-                                + (fv.y < v && r1Mark[fv.y] == stamp ? 1 : 0)
-                                + (fv.z < v && r1Mark[fv.z] == stamp ? 1 : 0);
-                    if (c >= 2) mMap[pr.first].second |= pr.second;
-                }
-            }
-            vertLocalMask[v + vi] = packTop2Mask(mMap);
-        }
-    }
-
-    // 10) Upload & allocate GPU buffers
+    // Upload & allocate GPU buffers
     const uint32_t numBox32 = std::max<uint32_t>(1u, (mCount + 31u) / 32u);
     const uint32_t numSuper32 = std::max<uint32_t>(1u, (numBox32 + 31u) / 32u);
-    impl->d_reordToOrigV          = msUploadDevice(reordToOrigV);
-    impl->d_meshletReordVerts     = msUploadDevice(meshletReordVerts);
-    impl->d_meshletFaceCount      = msUploadDevice(meshletFaceCount);
-    impl->d_meshletFacesLocal     = msUploadDevice(meshletFacesLocal);
-    impl->d_meshletFaceReordVerts = msUploadDevice(meshletFaceReordVerts);
-    impl->d_meshletFaceReordEdges = msUploadDevice(meshletFaceReordEdges);
-    impl->d_clusterSpan           = msUploadDevice(clusterSpans);
-    impl->d_reordVertAdj8         = msUploadDevice(reordVertAdj8);
-    impl->d_reordEdgeInfo         = msUploadDevice(reordEdgeInfo);
-    impl->d_reordEdgeAdj4         = msUploadDevice(reordEdgeAdj4);
-    impl->d_reordEdgeAdjExtra4    = highRecall ? msUploadDevice(reordEdgeAdjExtra4) : nullptr;
-    impl->d_reordEdgeHop4         = msUploadDevice(reordEdgeHop4);
-    impl->d_reordEdgeCrease4      = highRecall ? msUploadDevice(reordEdgeCrease4) : nullptr;
-    impl->d_vertLocalMask         = msUploadDevice(vertLocalMask);
-    impl->d_virtSampleInfo        = msUploadDevice(virtSampleInfo);
-    impl->d_faceAdj4              = msUploadDevice(faceAdj4);
+    const uint32_t edgeAlloc = std::max<uint32_t>(1u, e);
+    impl->d_reordToOrigV          = msUploadDevice<uint32_t>(view.reord_to_orig_v, v);
+    impl->d_meshletReordVerts     = msUploadDevice<uint32_t>(view.meshlet_reord_verts, slotCount);
+    impl->d_meshletFaceCount      = msUploadDevice<uint32_t>(view.meshlet_face_count, std::max<uint32_t>(1u, mCount));
+    impl->d_meshletFacesLocal     = msUploadDevice<uint32_t>(view.meshlet_faces_local, slotCount);
+    impl->d_meshletFaceReordVerts = msUploadDevice<uint4>(view.meshlet_face_reord_verts, slotCount);
+    impl->d_meshletFaceReordEdges = msUploadDevice<uint4>(view.meshlet_face_reord_edges, slotCount);
+    impl->d_clusterSpan           = msUploadDevice<uint2>(view.cluster_spans, clusterCount);
+    impl->d_reordVertAdj8         = msUploadDevice<MeshletDirectNeighbors>(view.reord_vert_adj8, std::max<uint32_t>(1u, v));
+    impl->d_reordEdgeInfo         = msUploadDevice<uint4>(view.reord_edge_info, edgeAlloc);
+    impl->d_reordEdgeAdj4         = msUploadDevice<uint4>(view.reord_edge_adj4, edgeAlloc);
+    impl->d_reordEdgeAdjExtra4    = highRecall ? msUploadDevice<uint4>(view.reord_edge_adj_extra4, edgeAlloc) : nullptr;
+    impl->d_reordEdgeHop4         = msUploadDevice<uint4>(view.reord_edge_hop4, edgeAlloc);
+    impl->d_reordEdgeCrease4      = highRecall ? msUploadDevice<uint4>(view.reord_edge_crease4, edgeAlloc) : nullptr;
+    impl->d_vertLocalMask         = msUploadDevice<MeshletVertLocalMask>(view.vert_local_mask, std::max<uint32_t>(1u, totalQ));
+    impl->d_virtSampleInfo        = msUploadDevice<uint4>(view.virt_sample_info, view.virt_sample_count);
+    impl->d_faceAdj4              = msUploadDevice<uint4>(view.face_adj4, slotCount);
+    fcd_core_meshlet_destroy(built);
 
     impl->d_pos4           = msAllocZeroDevice<float4>(std::max<uint32_t>(1u, totalQ));
     impl->d_prevPos4       = msAllocZeroDevice<float4>(std::max<uint32_t>(1u, v));
@@ -3013,7 +2362,7 @@ MeshletKnnCuda::MeshletKnnCuda(
     impl->params.faceCount = f;
     impl->params.edgeCount = e;
     impl->params.meshletCount = mCount;
-    impl->params.queryClusterCount = static_cast<uint32_t>(clusterSpans.size());
+    impl->params.queryClusterCount = clusterCount;
 
     valid = impl->d_reordToOrigV && impl->d_meshletReordVerts && impl->d_meshletFaceCount &&
             impl->d_meshletFacesLocal && impl->d_meshletFaceReordVerts && impl->d_meshletFaceReordEdges &&

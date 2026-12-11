@@ -97,6 +97,65 @@ void fcd_core_build_bvh8_geometry_raw(
     uint32_t* out_edge_child_max_ids
 );
 
+/* ---------- Meshlet-kNN Host Builder (implemented in C++17 core) ---------- */
+
+/* Opaque handle + zero-copy flat view of meshlet-knn static topology/query tables. */
+typedef struct FcdCoreMeshletData FcdCoreMeshletData;
+
+typedef struct FcdCoreMeshletView {
+    uint32_t vertex_count;
+    uint32_t face_count;
+    uint32_t edge_count;
+    uint32_t meshlet_count;
+    uint32_t slot_count;                       /* max(1, meshlet_count) * 32 */
+    uint32_t query_cluster_count;
+    uint32_t virt_sample_count;
+    uint32_t total_query_count;                /* vertex_count + virt_sample_count */
+    uint32_t high_recall;
+
+    const uint32_t* reord_to_orig_v;           /* [vertex_count] */
+    const uint32_t* meshlet_reord_verts;       /* [slot_count] */
+    const uint32_t* meshlet_face_count;        /* [max(1, meshlet_count)] */
+    const uint32_t* meshlet_faces_local;       /* [slot_count] */
+    const uint32_t* meshlet_face_reord_verts;  /* [slot_count * 4] */
+    const uint32_t* meshlet_face_reord_edges;  /* [slot_count * 4] */
+    const uint32_t* cluster_spans;             /* [query_cluster_count * 2] */
+    const uint32_t* reord_vert_adj8;           /* [max(1, vertex_count) * 8] */
+    const uint32_t* face_adj4;                 /* [slot_count * 4] */
+    const uint32_t* reord_edge_info;           /* [max(1, edge_count) * 4] */
+    const uint32_t* reord_edge_adj4;           /* [max(1, edge_count) * 4] */
+    const uint32_t* reord_edge_adj_extra4;     /* [max(1, edge_count) * 4] when high_recall != 0, else NULL */
+    const uint32_t* reord_edge_hop4;           /* [max(1, edge_count) * 4] */
+    const uint32_t* reord_edge_crease4;        /* [max(1, edge_count) * 4] when high_recall != 0, else NULL */
+    const uint32_t* vert_local_mask;           /* [max(1, total_query_count) * 6] */
+    const uint32_t* virt_sample_info;          /* [virt_sample_count * 4] when virt_sample_count > 0, else NULL */
+} FcdCoreMeshletView;
+
+/* Build meshlet-knn static tables from raw mesh arrays.
+ * Returns NULL if required pointers are NULL, indices are out of range, query_radius is
+ * non-finite or <= 0, virtual-sample packing limits are exceeded, or allocation fails.
+ * ee_both_sides != 0 keeps edge-edge hop candidates on both sides of each edge (FCD_EE_BOTH_SIDES builds). */
+FcdCoreMeshletData* fcd_core_meshlet_build(
+    const float* rest_positions,
+    uint32_t vertex_count,
+    const uint32_t* faces,
+    uint32_t face_count,
+    const uint32_t* edges,
+    uint32_t edge_count,
+    const uint32_t* face_edges,
+    const uint32_t* vert_adj8,
+    const uint32_t* edge_adj8,
+    const uint32_t* comp_ids,
+    float avg_edge_len,
+    float query_radius,
+    int32_t high_recall,
+    int32_t ee_both_sides
+);
+
+FcdCoreMeshletView fcd_core_meshlet_view(const FcdCoreMeshletData* data);
+
+void fcd_core_meshlet_destroy(FcdCoreMeshletData* data);
+
 /* ---------- Shared Config, Layout & Per-Step Scheduling (header-only C99) ---------- */
 
 static inline uint32_t fcd_core_ceil_div_u32(uint32_t n, uint32_t d) {

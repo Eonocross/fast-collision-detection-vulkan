@@ -66,7 +66,7 @@ class CollisionMesh:
     # Only a subclass with serial CPU kernels may run on the CPU device.
     cpu_capable = False
 
-    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda"):
+    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda", top_k=4):
         positions = np.asarray(rest_positions, dtype=np.float32)
         triangles = np.asarray(faces)
         if positions.ndim != 2 or positions.shape[1] != 3 or not np.isfinite(positions).all():
@@ -91,10 +91,11 @@ class CollisionMesh:
         self.faces = wp.array(triangles, dtype=wp.vec3i, device=self.device)
         self.edge_vertices = wp.array(self.edges, dtype=wp.vec2i, device=self.device)
         self.adjacency = wp.array(adjacency, dtype=ring_type, device=self.device)
+        self.top_k = 8 if top_k == 8 else 4
         self.counts = wp.zeros(2, dtype=int, device=self.device)
-        self.vt_query = wp.empty(4 * self.vertex_count, dtype=int, device=self.device)
+        self.vt_query = wp.empty(self.top_k * self.vertex_count, dtype=int, device=self.device)
         self.vt_target = wp.empty_like(self.vt_query)
-        self.ee_query = wp.empty(4 * self.edge_count, dtype=int, device=self.device)
+        self.ee_query = wp.empty(self.top_k * self.edge_count, dtype=int, device=self.device)
         self.ee_target = wp.empty_like(self.ee_query)
         self.vertex_order = wp.array(spatial_order(positions), dtype=int, device=self.device)
         self.edge_order = wp.array(spatial_order(positions[self.edges].mean(axis=1)), dtype=int, device=self.device)

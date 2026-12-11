@@ -16,7 +16,14 @@ from warp_collision_base import (
     ring_type,
     spatial_order,
 )
-from warp_geometry import edge_distance_squared, insert_contact, triangle_distance_squared
+from warp_geometry import (
+    edge_distance_squared,
+    insert_contact,
+    insert_contact8,
+    triangle_distance_squared,
+    vec8f,
+    vec8i,
+)
 
 wp.set_module_options({"enable_backward": False, "fast_math": True, "default_grid_stride": False})
 
@@ -711,11 +718,487 @@ def _build_meshlet_warp_topology(rest_positions, faces, edges, query_radius):
     return slot_faces, slot_face_edges, face_adj4, edge_adj4, edge_virt_span, virt_info, virt_t, len(virt_info_list), query_order
 
 
+@wp.func
+def ms_eval_tri8(
+    u0: int,
+    u1: int,
+    is_virt: bool,
+    p: wp.vec3,
+    ring0: ring_type,
+    ring1: ring_type,
+    cand_slot: int,
+    positions: wp.array[wp.vec3],
+    slot_faces: wp.array[wp.vec4i],
+    tri_lo: wp.array[wp.vec3],
+    tri_hi: wp.array[wp.vec3],
+    use_box: bool,
+    ids: vec8i,
+    dists: vec8f,
+):
+    if dists[7] <= 0.0 or cand_slot < 0:
+        return ids, dists
+    if (
+        cand_slot == ids[0]
+        or cand_slot == ids[1]
+        or cand_slot == ids[2]
+        or cand_slot == ids[3]
+        or cand_slot == ids[4]
+        or cand_slot == ids[5]
+        or cand_slot == ids[6]
+        or cand_slot == ids[7]
+    ):
+        return ids, dists
+    if use_box:
+        if box_distance_squared(tri_lo[cand_slot], tri_hi[cand_slot], p, p) >= dists[7]:
+            return ids, dists
+    fv = slot_faces[cand_slot]
+    a, b, c = fv[0], fv[1], fv[2]
+    if u0 == a or u0 == b or u0 == c:
+        return ids, dists
+    if is_virt and (u1 == a or u1 == b or u1 == c):
+        return ids, dists
+    pa, pb, pc = positions[a], positions[b], positions[c]
+    if not use_box:
+        if box_distance_squared(wp.min(pa, wp.min(pb, pc)), wp.max(pa, wp.max(pb, pc)), p, p) >= dists[7]:
+            return ids, dists
+    d2 = triangle_distance_squared(p, pa, pb, pc)
+    if d2 >= dists[7]:
+        return ids, dists
+    if d2 >= CREASE_SQUARED:
+        if not is_virt:
+            if ring_contains(ring0, a) or ring_contains(ring0, b) or ring_contains(ring0, c):
+                return ids, dists
+        else:
+            loc_cnt = (
+                int(ring_contains(ring0, a) or ring_contains(ring1, a))
+                + int(ring_contains(ring0, b) or ring_contains(ring1, b))
+                + int(ring_contains(ring0, c) or ring_contains(ring1, c))
+            )
+            if loc_cnt >= 2:
+                return ids, dists
+    return insert_contact8(ids, dists, cand_slot, d2)
+
+
+@wp.func
+def ms_eval_edge8(
+    edge_id: int,
+    u0: int,
+    u1: int,
+    p: wp.vec3,
+    q: wp.vec3,
+    e_lo: wp.vec3,
+    e_hi: wp.vec3,
+    ring0: ring_type,
+    ring1: ring_type,
+    cand: int,
+    positions: wp.array[wp.vec3],
+    edges: wp.array[wp.vec2i],
+    ids: vec8i,
+    dists: vec8f,
+    rev: wp.array2d[int],
+    rev_col: int,
+    scatter: bool,
+):
+    if cand < 0 or cand == edge_id:
+        return ids, dists
+    if cand < edge_id:
+        if scatter:
+            s_oe = edges[cand]
+            sv0, sv1 = s_oe[0], s_oe[1]
+            if u0 != sv0 and u0 != sv1 and u1 != sv0 and u1 != sv1:
+                sa, sb = positions[sv0], positions[sv1]
+                if box_distance_squared(e_lo, e_hi, wp.min(sa, sb), wp.max(sa, sb)) < dists[7]:
+                    wp.atomic_max(rev, cand, rev_col, edge_id)
+        return ids, dists
+    if dists[7] <= 0.0:
+        return ids, dists
+    if (
+        cand == ids[0]
+        or cand == ids[1]
+        or cand == ids[2]
+        or cand == ids[3]
+        or cand == ids[4]
+        or cand == ids[5]
+        or cand == ids[6]
+        or cand == ids[7]
+    ):
+        return ids, dists
+    oe = edges[cand]
+    v0, v1 = oe[0], oe[1]
+    if u0 == v0 or u0 == v1 or u1 == v0 or u1 == v1:
+        return ids, dists
+    a, b = positions[v0], positions[v1]
+    if box_distance_squared(e_lo, e_hi, wp.min(a, b), wp.max(a, b)) >= dists[7]:
+        return ids, dists
+    d2 = edge_distance_squared(p, q, a, b)
+    if d2 >= dists[7]:
+        return ids, dists
+    if d2 >= CREASE_SQUARED:
+        if (
+            ring_contains(ring0, v0)
+            or ring_contains(ring0, v1)
+            or ring_contains(ring1, v0)
+            or ring_contains(ring1, v1)
+        ):
+            return ids, dists
+    return insert_contact8(ids, dists, cand, d2)
+
+
+@wp.kernel
+def ms_warp_query_vt_k8_kernel(
+    positions: wp.array[wp.vec3],
+    query_pos: wp.array[wp.vec3],
+    prev_disc_pos: wp.array[wp.vec3],
+    query_order: wp.array[int],
+    virt_info: wp.array[wp.vec4i],
+    rings: wp.array[ring_type],
+    slot_faces: wp.array[wp.vec4i],
+    face_adj4: wp.array[wp.vec4i],
+    tri_lo: wp.array[wp.vec3],
+    tri_hi: wp.array[wp.vec3],
+    meshlet_lo: wp.array[wp.vec3],
+    meshlet_hi: wp.array[wp.vec3],
+    super_lo: wp.array[wp.vec3],
+    super_hi: wp.array[wp.vec3],
+    vt_prev: wp.array2d[vec8i],
+    counts: wp.array[int],
+    vt_query: wp.array[int],
+    vt_target: wp.array[int],
+    state: wp.array[int],
+    radius_sq: float,
+    v_count: int,
+    total_q: int,
+    face_count: int,
+    meshlet_count: int,
+    super_count: int,
+):
+    if state[2] == 0:
+        return
+    tid = wp.tid()
+    if tid == 0:
+        state[1] = 0
+    lane = tid & 31
+    q_idx = wp.min(tid, total_q - 1)
+    active = tid < total_q
+    rv = query_order[q_idx]
+    is_virt = rv >= v_count
+    u0 = rv
+    u1 = rv
+    if is_virt:
+        vi = virt_info[rv - v_count]
+        u0 = vi[0]
+        u1 = vi[1]
+    p = query_pos[rv]
+    if active and not is_virt:
+        prev_disc_pos[rv] = p
+    ring0 = rings[u0]
+    ring1 = rings[u1]
+
+    new_phase = state[0] & 1
+    old_phase = 1 - new_phase
+
+    ids = vec8i(-1)
+    dists = vec8f(radius_sq)
+
+    if active:
+        own = vt_prev[old_phase, rv]
+        for k in range(8):
+            s = ms_select8(own, k)
+            if s < 0:
+                break
+            ids, dists = ms_eval_tri8(u0, u1, is_virt, p, ring0, ring1, s, positions, slot_faces, tri_lo, tri_hi, True, ids, dists)
+        for k in range(2):
+            s = ms_select8(ids, k)
+            if s >= 0:
+                fa = face_adj4[s]
+                for j in range(3):
+                    nf = ms_select4(fa, j)
+                    if nf >= 0:
+                        ids, dists = ms_eval_tri8(u0, u1, is_virt, p, ring0, ring1, nf, positions, slot_faces, tri_lo, tri_hi, True, ids, dists)
+
+    t_px = wp.tile(p[0])
+    t_py = wp.tile(p[1])
+    t_pz = wp.tile(p[2])
+    q_lo = wp.vec3(
+        wp.tile_extract(wp.tile_min(t_px), 0),
+        wp.tile_extract(wp.tile_min(t_py), 0),
+        wp.tile_extract(wp.tile_min(t_pz), 0),
+    )
+    q_hi = wp.vec3(
+        wp.tile_extract(wp.tile_max(t_px), 0),
+        wp.tile_extract(wp.tile_max(t_py), 0),
+        wp.tile_extract(wp.tile_max(t_pz), 0),
+    )
+    t_w = wp.tile(wp.where(active, dists[7], 0.0))
+    sg_worst = wp.tile_extract(wp.tile_max(t_w), 0)
+
+    for sb in range(super_count):
+        if box_distance_squared(super_lo[sb], super_hi[sb], q_lo, q_hi) <= sg_worst:
+            m_start = sb * 32
+            m_end = wp.min(m_start + 32, meshlet_count)
+            for m in range(m_start, m_end):
+                if box_distance_squared(meshlet_lo[m], meshlet_hi[m], q_lo, q_hi) <= sg_worst:
+                    if active and box_distance_squared(meshlet_lo[m], meshlet_hi[m], p, p) <= dists[7]:
+                        f_start = m * 32
+                        f_end = wp.min(f_start + 32, face_count)
+                        for slot in range(f_start, f_end):
+                            ids, dists = ms_eval_tri8(u0, u1, is_virt, p, ring0, ring1, slot, positions, slot_faces, tri_lo, tri_hi, True, ids, dists)
+            t_w = wp.tile(wp.where(active, dists[7], 0.0))
+            sg_worst = wp.tile_extract(wp.tile_max(t_w), 0)
+
+    if active:
+        vt_prev[new_phase, rv] = ids
+
+    emit_cnt = int(0)
+    if active and not is_virt:
+        emit_cnt = (
+            int(ids[0] >= 0) + int(ids[1] >= 0) + int(ids[2] >= 0) + int(ids[3] >= 0)
+            + int(ids[4] >= 0) + int(ids[5] >= 0) + int(ids[6] >= 0) + int(ids[7] >= 0)
+        )
+    sizes = wp.tile(emit_cnt)
+    offsets = wp.tile_scan_inclusive(sizes)
+    total = wp.tile_sum(sizes)
+    base = wp.tile_atomic_add(counts, total, offset=0)
+    start = wp.tile_extract(base, 0) + wp.tile_extract(offsets, lane) - emit_cnt
+    for k in range(emit_cnt):
+        slot = ms_select8(ids, k)
+        vt_query[start + k] = rv
+        vt_target[start + k] = slot_faces[slot][3]
+
+
+@wp.kernel
+def ms_warp_reuse_vt_k8_kernel(
+    positions: wp.array[wp.vec3],
+    query_pos: wp.array[wp.vec3],
+    virt_info: wp.array[wp.vec4i],
+    rings: wp.array[ring_type],
+    slot_faces: wp.array[wp.vec4i],
+    face_adj4: wp.array[wp.vec4i],
+    tri_lo: wp.array[wp.vec3],
+    tri_hi: wp.array[wp.vec3],
+    vt_prev: wp.array2d[vec8i],
+    counts: wp.array[int],
+    vt_query: wp.array[int],
+    vt_target: wp.array[int],
+    state: wp.array[int],
+    radius_sq: float,
+    v_count: int,
+    total_q: int,
+):
+    if state[2] != 0:
+        return
+    rv = wp.tid()
+    lane = rv & 31
+    active = rv < total_q
+    is_virt = rv >= v_count
+    new_phase = state[0] & 1
+    old_phase = 1 - new_phase
+
+    ids = vec8i(-1)
+    dists = vec8f(radius_sq)
+
+    if active:
+        u0 = rv
+        u1 = rv
+        if is_virt:
+            vi = virt_info[rv - v_count]
+            u0 = vi[0]
+            u1 = vi[1]
+        p = query_pos[rv]
+        ring0 = rings[u0]
+        ring1 = rings[u1]
+
+        own = vt_prev[old_phase, rv]
+        for k in range(8):
+            s = ms_select8(own, k)
+            if s < 0:
+                break
+            ids, dists = ms_eval_tri8(u0, u1, is_virt, p, ring0, ring1, s, positions, slot_faces, tri_lo, tri_hi, False, ids, dists)
+
+        if not is_virt:
+            for k in range(6):
+                nb = ms_select8(ring0, k)
+                if nb < 0:
+                    break
+                ns = vt_prev[old_phase, nb][0]
+                if ns >= 0:
+                    ids, dists = ms_eval_tri8(u0, u1, False, p, ring0, ring1, ns, positions, slot_faces, tri_lo, tri_hi, False, ids, dists)
+        else:
+            for k in range(2):
+                s0 = ms_select8(vt_prev[old_phase, u0], k)
+                s1 = ms_select8(vt_prev[old_phase, u1], k)
+                if s0 >= 0:
+                    ids, dists = ms_eval_tri8(u0, u1, True, p, ring0, ring1, s0, positions, slot_faces, tri_lo, tri_hi, False, ids, dists)
+                if s1 >= 0:
+                    ids, dists = ms_eval_tri8(u0, u1, True, p, ring0, ring1, s1, positions, slot_faces, tri_lo, tri_hi, False, ids, dists)
+
+        surv = wp.vec4i(ids[0], ids[1], ids[2], ids[3])
+        for j in range(4):
+            s = ms_select4(surv, j)
+            if s >= 0:
+                fa = face_adj4[s]
+                for m in range(4):
+                    nf = ms_select4(fa, m)
+                    if nf < 0:
+                        break
+                    ids, dists = ms_eval_tri8(u0, u1, is_virt, p, ring0, ring1, nf, positions, slot_faces, tri_lo, tri_hi, False, ids, dists)
+
+        vt_prev[new_phase, rv] = ids
+
+    emit_cnt = int(0)
+    if active and not is_virt:
+        emit_cnt = (
+            int(ids[0] >= 0) + int(ids[1] >= 0) + int(ids[2] >= 0) + int(ids[3] >= 0)
+            + int(ids[4] >= 0) + int(ids[5] >= 0) + int(ids[6] >= 0) + int(ids[7] >= 0)
+        )
+    sizes = wp.tile(emit_cnt)
+    offsets = wp.tile_scan_inclusive(sizes)
+    total = wp.tile_sum(sizes)
+    base = wp.tile_atomic_add(counts, total, offset=0)
+    start = wp.tile_extract(base, 0) + wp.tile_extract(offsets, lane) - emit_cnt
+    for k in range(emit_cnt):
+        slot = ms_select8(ids, k)
+        vt_query[start + k] = rv
+        vt_target[start + k] = slot_faces[slot][3]
+
+
+@wp.kernel
+def ms_warp_ee_k8_kernel(
+    positions: wp.array[wp.vec3],
+    edges: wp.array[wp.vec2i],
+    edge_virt_span: wp.array[wp.vec2i],
+    rings: wp.array[ring_type],
+    slot_face_edges: wp.array[wp.vec4i],
+    edge_adj4: wp.array[wp.vec4i],
+    vt_prev: wp.array2d[vec8i],
+    ee_prev: wp.array2d[vec8i],
+    ee_rev: wp.array2d[int],
+    counts: wp.array[int],
+    ee_query: wp.array[int],
+    ee_target: wp.array[int],
+    state: wp.array[int],
+    radius_sq: float,
+    v_count: int,
+    edge_count: int,
+):
+    edge_id = wp.tid()
+    lane = edge_id & 31
+    active = edge_id < edge_count
+    step = state[0]
+    is_disc = state[2] != 0
+    new_phase = step & 1
+    old_phase = 1 - new_phase
+
+    ids = vec8i(-1)
+    dists = vec8f(radius_sq)
+
+    if active:
+        edge = edges[edge_id]
+        u0, u1 = edge[0], edge[1]
+        p, q = positions[u0], positions[u1]
+        e_lo, e_hi = wp.min(p, q), wp.max(p, q)
+        ring0, ring1 = rings[u0], rings[u1]
+        own = ee_prev[old_phase, edge_id]
+
+        for k in range(8):
+            cand = ms_select8(own, k)
+            if cand < 0:
+                break
+            ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, cand, positions, edges, ids, dists, ee_rev, 0, False)
+
+        for k in range(4):
+            h = ee_rev[edge_id, old_phase * 4 + k]
+            if h >= 0:
+                ee_rev[edge_id, old_phase * 4 + k] = -1
+                ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, h, positions, edges, ids, dists, ee_rev, 0, False)
+
+        vt0_all = vt_prev[new_phase, u0]
+        vt1_all = vt_prev[new_phase, u1]
+        vt0 = wp.vec4i(vt0_all[0], vt0_all[1], vt0_all[2], vt0_all[3])
+        vt1 = wp.vec4i(vt1_all[0], vt1_all[1], vt1_all[2], vt1_all[3])
+        vspan = edge_virt_span[edge_id]
+        v_base = v_count + vspan[0]
+        v_cnt = vspan[1]
+        f_lim = wp.where(is_disc, 4, 2)
+        total_q = 2 + v_cnt
+        for qi in range(total_q):
+            vts = vt0
+            if qi == 1:
+                vts = vt1
+            elif qi >= 2:
+                vs = vt_prev[new_phase, v_base + (qi - 2)]
+                vts = wp.vec4i(vs[0], vs[1], vs[2], vs[3])
+            for fj in range(f_lim):
+                f_slot = ms_select4(vts, fj)
+                if f_slot < 0:
+                    continue
+                if qi == 1 and (f_slot == vt0[0] or f_slot == vt0[1] or f_slot == vt0[2] or f_slot == vt0[3]):
+                    continue
+                fe = slot_face_edges[f_slot]
+                do_scat = is_disc and fj <= 1
+                if fe[3] <= edge_id and not do_scat:
+                    continue
+                for k in range(3):
+                    cand = ms_select4(fe, k)
+                    ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, cand, positions, edges, ids, dists, ee_rev, new_phase * 4 + ((edge_id + qi + fj + k + step) & 3), do_scat)
+
+        adj_e = edge_adj4[edge_id]
+        sec_slot = 1 + (step % 3)
+        for k in range(4):
+            ne = ms_select4(adj_e, k)
+            if ne < 0:
+                break
+            n_own = ee_prev[old_phase, ne]
+            if n_own[0] >= 0:
+                ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, n_own[0], positions, edges, ids, dists, ee_rev, 0, False)
+                sec = ms_select8(n_own, sec_slot)
+                if sec < 0:
+                    sec = n_own[1]
+                if sec >= 0:
+                    ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, sec, positions, edges, ids, dists, ee_rev, 0, False)
+
+        p0 = ids[0]
+        p1 = ms_select8(ids, sec_slot)
+        if p1 < 0:
+            p1 = ids[1]
+        if p0 >= 0:
+            w0 = edge_adj4[p0]
+            for k in range(4):
+                cand = ms_select4(w0, k)
+                if cand < 0:
+                    break
+                ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, cand, positions, edges, ids, dists, ee_rev, 0, False)
+        if p1 >= 0 and p1 != p0:
+            w1 = edge_adj4[p1]
+            for k in range(4):
+                cand = ms_select4(w1, k)
+                if cand < 0:
+                    break
+                ids, dists = ms_eval_edge8(edge_id, u0, u1, p, q, e_lo, e_hi, ring0, ring1, cand, positions, edges, ids, dists, ee_rev, 0, False)
+
+        ee_prev[new_phase, edge_id] = ids
+
+    emit_cnt = int(0)
+    if active:
+        emit_cnt = (
+            int(ids[0] >= 0) + int(ids[1] >= 0) + int(ids[2] >= 0) + int(ids[3] >= 0)
+            + int(ids[4] >= 0) + int(ids[5] >= 0) + int(ids[6] >= 0) + int(ids[7] >= 0)
+        )
+    sizes = wp.tile(emit_cnt)
+    offsets = wp.tile_scan_inclusive(sizes)
+    total = wp.tile_sum(sizes)
+    base = wp.tile_atomic_add(counts, total, offset=1)
+    start = wp.tile_extract(base, 0) + wp.tile_extract(offsets, lane) - emit_cnt
+    for k in range(emit_cnt):
+        ee_query[start + k] = edge_id
+        ee_target[start + k] = ms_select8(ids, k)
+
+
 class WarpMeshletCollisionDetector(CollisionMesh):
     """Pure-Warp meshlet-kNN proximity detector with 2-level broadphase and CFL reuse."""
 
-    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda"):
-        super().__init__(rest_positions, faces, query_radius, device)
+    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda", top_k=4):
+        super().__init__(rest_positions, faces, query_radius, device, top_k=top_k)
         (
             slot_faces,
             slot_face_edges,
@@ -751,10 +1234,14 @@ class WarpMeshletCollisionDetector(CollisionMesh):
         self.super_lo = wp.empty(self.super_count, dtype=wp.vec3, device=self.device)
         self.super_hi = wp.empty(self.super_count, dtype=wp.vec3, device=self.device)
 
-        self.vt_prev = wp.full((2, self.total_q), -1, dtype=wp.vec4i, device=self.device)
-        self.ee_prev = wp.full((2, self.edge_count), -1, dtype=wp.vec4i, device=self.device)
+        prev_dtype = vec8i if self.top_k == 8 else wp.vec4i
+        self.vt_prev = wp.full((2, self.total_q), -1, dtype=prev_dtype, device=self.device)
+        self.ee_prev = wp.full((2, self.edge_count), -1, dtype=prev_dtype, device=self.device)
         self.ee_rev = wp.full((self.edge_count, 8), -1, dtype=int, device=self.device)
         self.state = wp.array([-1, 0, 1], dtype=int, device=self.device)
+        self._query_vt_kernel = ms_warp_query_vt_k8_kernel if self.top_k == 8 else ms_warp_query_vt_kernel
+        self._reuse_vt_kernel = ms_warp_reuse_vt_k8_kernel if self.top_k == 8 else ms_warp_reuse_vt_kernel
+        self._ee_kernel = ms_warp_ee_k8_kernel if self.top_k == 8 else ms_warp_ee_kernel
 
     def reset(self):
         self.counts.zero_()
@@ -802,7 +1289,7 @@ class WarpMeshletCollisionDetector(CollisionMesh):
         )
         q_threads = ((self.total_q + 31) // 32) * 32
         wp.launch(
-            ms_warp_query_vt_kernel,
+            self._query_vt_kernel,
             q_threads,
             [positions, self.query_pos, self.prev_disc_pos, self.query_order, self.virt_info,
              self.adjacency, self.slot_faces, self.face_adj4, self.tri_lo, self.tri_hi,
@@ -813,7 +1300,7 @@ class WarpMeshletCollisionDetector(CollisionMesh):
             device=self.device,
         )
         wp.launch(
-            ms_warp_reuse_vt_kernel,
+            self._reuse_vt_kernel,
             q_threads,
             [positions, self.query_pos, self.virt_info, self.adjacency, self.slot_faces, self.face_adj4,
              self.tri_lo, self.tri_hi, self.vt_prev, self.counts, self.vt_query, self.vt_target,
@@ -823,7 +1310,7 @@ class WarpMeshletCollisionDetector(CollisionMesh):
         )
         e_threads = ((self.edge_count + 31) // 32) * 32
         wp.launch(
-            ms_warp_ee_kernel,
+            self._ee_kernel,
             e_threads,
             [positions, self.edge_vertices, self.edge_virt_span, self.adjacency, self.slot_face_edges,
              self.edge_adj4, self.vt_prev, self.ee_prev, self.ee_rev,

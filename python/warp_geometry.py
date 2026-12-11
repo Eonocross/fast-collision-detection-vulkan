@@ -1,12 +1,31 @@
 """Distance primitives with bounded branches for coherent GPU batches."""
 import warp as wp
 
+vec8i = wp.types.vector(length=8, dtype=wp.int32)
+vec8f = wp.types.vector(length=8, dtype=wp.float32)
+
 
 @wp.func
 def insert_contact(ids: wp.vec4i, distances: wp.vec4, candidate: int, distance: float):
     carry_id, carry_distance = candidate, distance
     result_ids, result_distances = wp.vec4i(-1), wp.vec4(0.0)
     for slot in range(4):
+        nearer = carry_distance < distances[slot]
+        result_ids[slot] = wp.where(nearer, carry_id, ids[slot])
+        next_id = wp.where(nearer, ids[slot], carry_id)
+        result_distances[slot] = wp.min(carry_distance, distances[slot])
+        carry_distance = wp.max(carry_distance, distances[slot])
+        carry_id = next_id
+    return result_ids, result_distances
+
+
+@wp.func
+def insert_contact8(ids: vec8i, distances: vec8f, candidate: int, distance: float):
+    if distance >= distances[7]:
+        return ids, distances
+    carry_id, carry_distance = candidate, distance
+    result_ids, result_distances = vec8i(-1), vec8f(0.0)
+    for slot in range(8):
         nearer = carry_distance < distances[slot]
         result_ids[slot] = wp.where(nearer, carry_id, ids[slot])
         next_id = wp.where(nearer, ids[slot], carry_id)

@@ -12,7 +12,14 @@ serial variant exists to check recall without a GPU; the detector itself is CUDA
 import numpy as np
 import warp as wp
 from warp_collision_base import (CollisionMesh, ring_type, CREASE_SQUARED, ring_contains, box_distance_squared)
-from warp_geometry import triangle_distance_squared, edge_distance_squared, insert_contact
+from warp_geometry import (
+    triangle_distance_squared,
+    edge_distance_squared,
+    insert_contact,
+    insert_contact8,
+    vec8f,
+    vec8i,
+)
 from warp_rest_topology import vertex_faces_by_rest_geometry, edge_neighbors_by_rest_geometry
 
 wp.set_module_options({"enable_backward": False, "fast_math": True, "block_dim": 128, "default_grid_stride": False})
@@ -633,9 +640,371 @@ def make_edge_kernel(serial, merged_expansion):
     return edge_st_kernel
 
 
+@wp.func
+def erase_contact8(ids: vec8i, distances: vec8f, selected: int, cutoff: float):
+    if ids[0] == selected:
+        return vec8i(ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], -1), vec8f(distances[1], distances[2], distances[3], distances[4], distances[5], distances[6], distances[7], cutoff)
+    if ids[1] == selected:
+        return vec8i(ids[0], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7], -1), vec8f(distances[0], distances[2], distances[3], distances[4], distances[5], distances[6], distances[7], cutoff)
+    if ids[2] == selected:
+        return vec8i(ids[0], ids[1], ids[3], ids[4], ids[5], ids[6], ids[7], -1), vec8f(distances[0], distances[1], distances[3], distances[4], distances[5], distances[6], distances[7], cutoff)
+    if ids[3] == selected:
+        return vec8i(ids[0], ids[1], ids[2], ids[4], ids[5], ids[6], ids[7], -1), vec8f(distances[0], distances[1], distances[2], distances[4], distances[5], distances[6], distances[7], cutoff)
+    if ids[4] == selected:
+        return vec8i(ids[0], ids[1], ids[2], ids[3], ids[5], ids[6], ids[7], -1), vec8f(distances[0], distances[1], distances[2], distances[3], distances[5], distances[6], distances[7], cutoff)
+    if ids[5] == selected:
+        return vec8i(ids[0], ids[1], ids[2], ids[3], ids[4], ids[6], ids[7], -1), vec8f(distances[0], distances[1], distances[2], distances[3], distances[4], distances[6], distances[7], cutoff)
+    if ids[6] == selected:
+        return vec8i(ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[7], -1), vec8f(distances[0], distances[1], distances[2], distances[3], distances[4], distances[5], distances[7], cutoff)
+    if ids[7] == selected:
+        return vec8i(ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], -1), vec8f(distances[0], distances[1], distances[2], distances[3], distances[4], distances[5], distances[6], cutoff)
+    return ids, distances
+
+
+@wp.func
+def evaluate_triangle8(vertex: int, p: wp.vec3, ring: ring_type, candidate: int,
+                       positions: wp.array[wp.vec3], faces: wp.array[wp.vec3i],
+                       ids: vec8i, distances: vec8f):
+    if (distances[7] <= 0.0 or candidate < 0
+            or candidate == ids[0] or candidate == ids[1] or candidate == ids[2] or candidate == ids[3]
+            or candidate == ids[4] or candidate == ids[5] or candidate == ids[6] or candidate == ids[7]):
+        return ids, distances
+    face = faces[candidate]
+    if vertex == face[0] or vertex == face[1] or vertex == face[2]:
+        return ids, distances
+    a, b, c = positions[face[0]], positions[face[1]], positions[face[2]]
+    if box_distance_squared(wp.min(a, wp.min(b, c)), wp.max(a, wp.max(b, c)), p, p) >= distances[7]:
+        return ids, distances
+    distance = triangle_distance_squared(p, a, b, c)
+    if distance >= distances[7]:
+        return ids, distances
+    if distance >= CREASE_SQUARED and (ring_contains(ring, face[0]) or ring_contains(ring, face[1]) or ring_contains(ring, face[2])):
+        return ids, distances
+    return insert_contact8(ids, distances, candidate, distance)
+
+
+@wp.func
+def evaluate_edge8(edge_id: int, edge: wp.vec2i, p: wp.vec3, q: wp.vec3, ring0: ring_type, ring1: ring_type,
+                   candidate: int, positions: wp.array[wp.vec3], edges: wp.array[wp.vec2i],
+                   ids: vec8i, distances: vec8f, reverse: wp.array2d[int], phase: int, slot: int, scatter: bool, key: int):
+    if candidate < 0 or candidate == edge_id:
+        return ids, distances
+    if candidate < edge_id:
+        if scatter:
+            wp.atomic_max(reverse, candidate, phase * 4 + slot, key)
+        return ids, distances
+    if (distances[7] <= 0.0
+            or candidate == ids[0] or candidate == ids[1] or candidate == ids[2] or candidate == ids[3]
+            or candidate == ids[4] or candidate == ids[5] or candidate == ids[6] or candidate == ids[7]):
+        return ids, distances
+    other = edges[candidate]
+    if edge[0] == other[0] or edge[0] == other[1] or edge[1] == other[0] or edge[1] == other[1]:
+        return ids, distances
+    a, b = positions[other[0]], positions[other[1]]
+    if box_distance_squared(wp.min(a, b), wp.max(a, b), wp.min(p, q), wp.max(p, q)) >= distances[7]:
+        return ids, distances
+    distance = edge_distance_squared(p, q, a, b)
+    if distance >= distances[7]:
+        return ids, distances
+    if distance >= CREASE_SQUARED and (ring_contains(ring0, other[0]) or ring_contains(ring0, other[1]) or ring_contains(ring1, other[0]) or ring_contains(ring1, other[1])):
+        return ids, distances
+    return insert_contact8(ids, distances, candidate, distance)
+
+
+@wp.func
+def expansion_entry8(lane: int, epoch: int, edge_id: int, edge: wp.vec2i, p: wp.vec3, q: wp.vec3, ring0: ring_type, ring1: ring_type,
+                     positions: wp.array[wp.vec3], edges: wp.array[wp.vec2i], edge_neighbors: wp.array[ring_type],
+                     result: vec8i, result_distances: vec8f, reverse: wp.array2d[int], phase: int, scatter: bool, key: int):
+    entry = MinimumContact()
+    entry.distance = result_distances[7]
+    entry.identifier = 2147483647
+    if result[0] < 0:
+        return entry
+    seed = result[0]
+    if lane >= 2:
+        seed = select_eight(result, 1 + epoch % 3)
+        if seed < 0:
+            seed = result[0]
+    candidate = select_eight(edge_neighbors[seed], (lane + 2 * epoch) & 7)
+    ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, result, result_distances,
+                                    reverse, phase, (edge_id + lane + 72 + epoch) & 3, scatter, key)
+    for slot in range(8):
+        if candidate >= 0 and ids[slot] == candidate:
+            entry.distance = distances[slot]
+            entry.identifier = candidate
+    return entry
+
+
+@wp.func
+def merge_entry8(result: vec8i, result_distances: vec8f, entry: MinimumContact):
+    candidate = entry.identifier
+    if (candidate == 2147483647
+            or candidate == result[0] or candidate == result[1] or candidate == result[2] or candidate == result[3]
+            or candidate == result[4] or candidate == result[5] or candidate == result[6] or candidate == result[7]):
+        return result, result_distances
+    return insert_contact8(result, result_distances, candidate, entry.distance)
+
+
+def make_vertex_k8_kernel():
+    @wp.kernel
+    def vertex_st_k8_kernel(order: wp.array[int], positions: wp.array[wp.vec3], faces: wp.array[wp.vec3i], rings: wp.array[ring_type],
+                            face_neighbors: wp.array[wp.vec4i], previous: wp.array2d[vec8i],
+                            hash_counts: wp.array[int], slots: wp.array2d[int], cell_size: float, hash_mask: int, radius: float,
+                            counts: wp.array[int], query_ids: wp.array[int], target_ids: wp.array[int], step: wp.array[int], motion: wp.array[int], last_positions: wp.array[wp.vec3], vertex_reverse: wp.array2d[int], vertex_faces: wp.array[wp.vec2i]):
+        thread = wp.tid()
+        block_slot = thread % 128
+        raw_vertex, lane = (thread // 128) * 32 + (block_slot % 32), block_slot // 32
+        vertex = order[wp.min(raw_vertex, positions.shape[0] - 1)]
+        p, ring = positions[vertex], rings[vertex]
+        do_hash = (step[0] & 1) == 0 or motion[0] == step[0]
+        if do_hash and lane == 0 and raw_vertex < positions.shape[0]:
+            last_positions[vertex] = p
+        new_phase = step[0] & 1
+        old_phase = 1 - new_phase
+        own = previous[old_phase, vertex]
+        cell = p / cell_size - wp.vec3(0.5)
+        x, y, z = int(wp.floor(cell[0])), int(wp.floor(cell[1])), int(wp.floor(cell[2]))
+        ids, distances = vec8i(-1), vec8f(radius * radius)
+        seed_d_lo = wp.tile(seed_triangle_distance(vertex, p, ring, select_eight(own, lane), positions, faces, radius * radius))
+        seed_d_hi = wp.tile(seed_triangle_distance(vertex, p, ring, select_eight(own, lane + 4), positions, faces, radius * radius))
+        for seed_slot in range(4):
+            distance = wp.tile_extract(seed_d_lo, (raw_vertex % 32) + seed_slot * 32)
+            if distance < distances[7]:
+                ids, distances = insert_contact8(ids, distances, own[seed_slot], distance)
+        for seed_slot in range(4):
+            distance = wp.tile_extract(seed_d_hi, (raw_vertex % 32) + seed_slot * 32)
+            if distance < distances[7]:
+                ids, distances = insert_contact8(ids, distances, own[seed_slot + 4], distance)
+        hint = vertex_reverse[vertex, old_phase * 4 + lane]
+        if hint >= 0:
+            if raw_vertex < positions.shape[0]:
+                vertex_reverse[vertex, old_phase * 4 + lane] = -1
+            candidate = decode_hint(hint, step[0] - 1)
+            ids, distances = evaluate_triangle8(vertex, p, ring, candidate, positions, faces, ids, distances)
+        for index_round in range(2):
+            index = lane + 4 * index_round
+            neighbor = select_eight(ring, index)
+            if neighbor >= 0:
+                ids, distances = evaluate_triangle8(vertex, p, ring, previous[old_phase, neighbor][0], positions, faces, ids, distances)
+        for index_round in range(4):
+            index = lane + 4 * index_round
+            seed = select_eight(own, index // 4)
+            if seed >= 0:
+                candidate = select_four(face_neighbors[seed], index % 4)
+                ids, distances = evaluate_triangle8(vertex, p, ring, candidate, positions, faces, ids, distances)
+        if do_hash:
+            for index in range(lane, 64, 4):
+                corner = index // 8
+                bucket = hash_cell(x + (corner & 1), y + ((corner >> 1) & 1), z + ((corner >> 2) & 1), hash_mask)
+                slot = index % 8
+                if slot < hash_counts[bucket]:
+                    ids, distances = evaluate_triangle8(vertex, p, ring, slots[bucket, slot], positions, faces, ids, distances)
+        result = vec8i(-1)
+        selected_distances = vec8f(radius * radius)
+        for rank in range(8):
+            selected, minimum_distance = group_minimum(distances[0], ids[0], raw_vertex)
+            if selected < 2147483647:
+                result[rank] = selected
+                selected_distances[rank] = minimum_distance
+            ids, distances = erase_contact8(ids, distances, selected, radius * radius)
+        frontier = wp.vec4i(result[0], result[1], result[2], result[3])
+        ids, distances = result, selected_distances
+        for expansion_index_round in range(4):
+            expansion_index = lane + 4 * expansion_index_round
+            seed = select_four(frontier, expansion_index // 4)
+            if seed >= 0:
+                candidate = select_four(face_neighbors[seed], expansion_index % 4)
+                ids, distances = evaluate_triangle8(vertex, p, ring, candidate, positions, faces, ids, distances)
+        result = vec8i(-1)
+        for rank in range(8):
+            selected, minimum_distance = group_minimum(distances[0], ids[0], raw_vertex)
+            if selected < 2147483647:
+                result[rank] = selected
+            ids, distances = erase_contact8(ids, distances, selected, radius * radius)
+        count = int(0)
+        if lane == 0 and raw_vertex < positions.shape[0]:
+            seed_result = result
+            nonlocal_slot = int(-1)
+            for rank in range(8):
+                target = result[rank]
+                if target >= 0 and nonlocal_slot < 0:
+                    face = faces[target]
+                    if not (ring_contains(ring, face[0]) or ring_contains(ring, face[1]) or ring_contains(ring, face[2])):
+                        nonlocal_slot = rank
+            if nonlocal_slot > 0:
+                chosen = select_eight(result, nonlocal_slot)
+                for shift in range(7, 0, -1):
+                    if shift <= nonlocal_slot:
+                        seed_result[shift] = result[shift - 1]
+                seed_result[0] = chosen
+            previous[new_phase, vertex] = seed_result
+            incident = vertex_faces[vertex]
+            if incident[0] >= 0:
+                first = encode_hint(incident[0], step[0])
+                last = encode_hint(wp.where(incident[1] >= 0, incident[1], incident[0]), step[0])
+                base_slot = int((wp.uint32(vertex) * wp.uint32(2654435761) + wp.uint32(step[0])) % wp.uint32(3))
+                emitted = int(0)
+                for rank in range(4):
+                    target = seed_result[rank]
+                    if target >= 0:
+                        face = faces[target]
+                        local = ring_contains(ring, face[0]) or ring_contains(ring, face[1]) or ring_contains(ring, face[2])
+                        if not local:
+                            if emitted == 0:
+                                wp.atomic_max(vertex_reverse, face[0], new_phase * 4 + base_slot, first)
+                                wp.atomic_max(vertex_reverse, face[1], new_phase * 4 + (base_slot + 1) % 3, last)
+                                wp.atomic_max(vertex_reverse, face[2], new_phase * 4 + (base_slot + 2) % 3, first)
+                            else:
+                                corner = select_three(face, (vertex + step[0] + emitted - 1) % 3)
+                                wp.atomic_max(vertex_reverse, corner, new_phase * 4 + (base_slot + emitted) % 3, wp.where((emitted & 1) == 1, last, first))
+                            emitted += 1
+                        else:
+                            corner = wp.where(not ring_contains(ring, face[0]), face[0], wp.where(not ring_contains(ring, face[1]), face[1], wp.where(not ring_contains(ring, face[2]), face[2], -1)))
+                            if corner >= 0:
+                                wp.atomic_max(vertex_reverse, corner, new_phase * 4 + 3, wp.where(((rank + step[0]) & 1) == 1, last, first))
+            count = (int(result[0] >= 0) + int(result[1] >= 0) + int(result[2] >= 0) + int(result[3] >= 0)
+                     + int(result[4] >= 0) + int(result[5] >= 0) + int(result[6] >= 0) + int(result[7] >= 0))
+        sizes = wp.tile(count)
+        offsets = wp.tile_scan_inclusive(sizes)
+        total = wp.tile_sum(sizes)
+        base = wp.tile_atomic_add(counts, total, offset=0)
+        start = wp.tile_extract(base, 0) + wp.tile_extract(offsets, block_slot) - count
+        for slot in range(count):
+            query_ids[start + slot] = vertex
+            target_ids[start + slot] = select_eight(result, slot)
+
+    return vertex_st_k8_kernel
+
+
+def make_edge_k8_kernel(merged_expansion):
+    @wp.kernel
+    def edge_st_k8_kernel(order: wp.array[int], positions: wp.array[wp.vec3], edges: wp.array[wp.vec2i], rings: wp.array[ring_type],
+                          face_edges: wp.array[wp.vec3i], edge_neighbors: wp.array[ring_type],
+                          vertices: wp.array2d[vec8i], previous: wp.array2d[vec8i], reverse: wp.array2d[int],
+                          hash_counts: wp.array[int], slots: wp.array2d[int], cell_size: float, hash_mask: int, radius: float, step: wp.array[int],
+                          counts: wp.array[int], query_ids: wp.array[int], target_ids: wp.array[int], motion: wp.array[int]):
+        thread = wp.tid()
+        block_slot = thread % 128
+        raw_edge, lane = (thread // 128) * 32 + (block_slot % 32), block_slot // 32
+        edge_id = order[wp.min(raw_edge, edges.shape[0] - 1)]
+        edge = edges[edge_id]
+        p, q = positions[edge[0]], positions[edge[1]]
+        ring0, ring1, neighbors = rings[edge[0]], rings[edge[1]], edge_neighbors[edge_id]
+        new_phase = step[0] & 1
+        old_phase = 1 - new_phase
+        own = previous[old_phase, edge_id]
+        center = (p + q) * (0.5 / cell_size)
+        bucket = hash_cell(int(wp.floor(center[0])), int(wp.floor(center[1])), int(wp.floor(center[2])), hash_mask)
+        ids, distances = vec8i(-1), vec8f(radius * radius)
+        seed_d_lo = wp.tile(seed_edge_distance(p, q, ring0, ring1, select_eight(own, lane), positions, edges, radius * radius))
+        seed_d_hi = wp.tile(seed_edge_distance(p, q, ring0, ring1, select_eight(own, lane + 4), positions, edges, radius * radius))
+        for seed_slot in range(4):
+            distance = wp.tile_extract(seed_d_lo, (raw_edge % 32) + seed_slot * 32)
+            if distance < distances[7]:
+                ids, distances = insert_contact8(ids, distances, own[seed_slot], distance)
+        for seed_slot in range(4):
+            distance = wp.tile_extract(seed_d_hi, (raw_edge % 32) + seed_slot * 32)
+            if distance < distances[7]:
+                ids, distances = insert_contact8(ids, distances, own[seed_slot + 4], distance)
+        epoch = step[0]
+        scatter = raw_edge < edges.shape[0]
+        edge_key = encode_hint(edge_id, epoch)
+        first_all = vertices[new_phase, edge[0]]
+        second_all = vertices[new_phase, edge[1]]
+        first_faces = wp.vec4i(first_all[0], first_all[1], first_all[2], first_all[3])
+        second_faces = wp.vec4i(second_all[0], second_all[1], second_all[2], second_all[3])
+        for index_round in range(4):
+            index = lane + 4 * index_round
+            neighbor = select_eight(neighbors, index // 2)
+            if neighbor >= 0:
+                neighbor_contacts = previous[old_phase, neighbor]
+                probe = wp.where((index & 1) == 0, 0, 1 + epoch % 3)
+                candidate = select_eight(neighbor_contacts, probe)
+                if candidate < 0 and probe > 0:
+                    candidate = neighbor_contacts[1]
+                ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, 0, False, edge_key)
+        for index_round in range(6):
+            index = lane + 4 * index_round
+            face = int(-1)
+            if index < 12:
+                face = select_four(first_faces, index // 3)
+            else:
+                face = select_four(second_faces, index // 3 - 4)
+                if face == first_faces[0] or face == first_faces[1] or face == first_faces[2] or face == first_faces[3]:
+                    face = -1
+            if face >= 0:
+                candidate = select_three(face_edges[face], index % 3)
+                ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + index + 16 + epoch) & 3, scatter, edge_key)
+        if own[0] >= 0:
+            candidate = select_eight(edge_neighbors[own[0]], (lane + epoch) & 7)
+            ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + lane + 40 + epoch) & 3, scatter, edge_key)
+            sec_seed = select_eight(own, 1 + epoch % 3)
+            if sec_seed < 0:
+                sec_seed = own[1]
+            if sec_seed >= 0 and sec_seed != own[0]:
+                candidate = select_eight(edge_neighbors[sec_seed], (lane + epoch + 4) & 7)
+                ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + lane + 42 + epoch) & 3, scatter, edge_key)
+        if own[7] < 0 and ((epoch & 1) == 0 or motion[0] == epoch):
+            for index_round in range(6):
+                index = lane + 4 * index_round
+                slot = index // 3
+                if slot < hash_counts[bucket]:
+                    face = slots[bucket, slot]
+                    candidate = select_three(face_edges[face], index % 3)
+                    ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + index + 44 + epoch) & 3, scatter, edge_key)
+        if wp.length_sq(q - p) > 4.0 * radius * radius and ((epoch & 1) == 0 or motion[0] == epoch):
+            t = 0.2 + 0.2 * float(lane)
+            probe_pt = (p + (q - p) * t) / cell_size
+            ibucket = hash_cell(int(wp.floor(probe_pt[0])), int(wp.floor(probe_pt[1])), int(wp.floor(probe_pt[2])), hash_mask)
+            icount = wp.min(hash_counts[ibucket], 8)
+            for slot in range(icount):
+                face = slots[ibucket, slot]
+                fe = face_edges[face]
+                for k in range(3):
+                    candidate = select_three(fe, k)
+                    ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + slot * 3 + k + epoch) & 3, scatter, edge_key)
+        hint = reverse[edge_id, old_phase * 4 + lane]
+        if hint >= 0:
+            if scatter:
+                reverse[edge_id, old_phase * 4 + lane] = -1
+            candidate = decode_hint(hint, epoch - 1)
+            ids, distances = evaluate_edge8(edge_id, edge, p, q, ring0, ring1, candidate, positions, edges, ids, distances, reverse, new_phase, (edge_id + lane + 68 + epoch) & 3, scatter, edge_key)
+        result = vec8i(-1)
+        result_distances = vec8f(radius * radius)
+        for rank in range(8):
+            selected, minimum_distance = group_minimum(distances[0], ids[0], raw_edge)
+            if selected < 2147483647:
+                result[rank] = selected
+                result_distances[rank] = minimum_distance
+            ids, distances = erase_contact8(ids, distances, selected, radius * radius)
+        if wp.static(merged_expansion):
+            shared = wp.tile(expansion_entry8(lane, epoch, edge_id, edge, p, q, ring0, ring1, positions, edges, edge_neighbors,
+                                              result, result_distances, reverse, new_phase, scatter, edge_key))
+            for l in range(4):
+                result, result_distances = merge_entry8(result, result_distances, wp.tile_extract(shared, raw_edge % 32 + 32 * l))
+        count = int(0)
+        if lane == 0 and raw_edge < edges.shape[0]:
+            previous[new_phase, edge_id] = result
+            count = (int(result[0] >= 0) + int(result[1] >= 0) + int(result[2] >= 0) + int(result[3] >= 0)
+                     + int(result[4] >= 0) + int(result[5] >= 0) + int(result[6] >= 0) + int(result[7] >= 0))
+        sizes = wp.tile(count)
+        offsets = wp.tile_scan_inclusive(sizes)
+        total = wp.tile_sum(sizes)
+        base = wp.tile_atomic_add(counts, total, offset=1)
+        start = wp.tile_extract(base, 0) + wp.tile_extract(offsets, block_slot) - count
+        for slot in range(count):
+            query_ids[start + slot] = edge_id
+            target_ids[start + slot] = select_eight(result, slot)
+
+    return edge_st_k8_kernel
+
+
 vertex_st_kernel = make_vertex_kernel(False)
 edge_st_kernel = make_edge_kernel(False, True)
 edge_st_fast_kernel = make_edge_kernel(False, False)
+vertex_st_k8_kernel = make_vertex_k8_kernel()
+edge_st_k8_kernel = make_edge_k8_kernel(True)
+edge_st_fast_k8_kernel = make_edge_k8_kernel(False)
 
 
 def propagation_topology(faces, edges):
@@ -673,11 +1042,14 @@ class WarpCollisionDetector(CollisionMesh):
     Use one detector per trajectory and stream. Call reset() before an independent
     run. Discrete contact selection does not support autodiff.
     """
-    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda", merged_expansion=True):
+    def __init__(self, rest_positions, faces, query_radius=0.0075, device="cuda", merged_expansion=True, top_k=4):
         """`merged_expansion=False` skips the EE step-4 expansion from the merged list: faster, lower EE recall."""
-        super().__init__(rest_positions, faces, query_radius, device)
+        super().__init__(rest_positions, faces, query_radius, device, top_k=top_k)
         if not hasattr(self, "_kernels"):
-            self._kernels = (vertex_st_kernel, edge_st_kernel if merged_expansion else edge_st_fast_kernel)
+            if self.top_k == 8:
+                self._kernels = (vertex_st_k8_kernel, edge_st_k8_kernel if merged_expansion else edge_st_fast_k8_kernel)
+            else:
+                self._kernels = (vertex_st_kernel, edge_st_kernel if merged_expansion else edge_st_fast_kernel)
         face_edges, face_neighbors = propagation_topology(np.asarray(faces), self.edges)
         # Same rules and float32 rest positions as the shared C++ core, so the tables match it.
         rest = np.asarray(rest_positions, np.float32)
@@ -688,8 +1060,9 @@ class WarpCollisionDetector(CollisionMesh):
         self.face_edges = wp.array(face_edges, dtype=wp.vec3i, device=self.device)
         self.face_neighbors = wp.array(face_neighbors, dtype=wp.vec4i, device=self.device)
         self.edge_neighbors = wp.array(edge_neighbors, dtype=ring_type, device=self.device)
-        self.previous_vt = wp.full((2, self.vertex_count), -1, dtype=wp.vec4i, device=self.device)
-        self.previous_ee = wp.full((2, self.edge_count), -1, dtype=wp.vec4i, device=self.device)
+        prev_dtype = vec8i if self.top_k == 8 else wp.vec4i
+        self.previous_vt = wp.full((2, self.vertex_count), -1, dtype=prev_dtype, device=self.device)
+        self.previous_ee = wp.full((2, self.edge_count), -1, dtype=prev_dtype, device=self.device)
         self.reverse = wp.full((self.edge_count, 8), -1, dtype=int, device=self.device)
         self.step = wp.full(1, -1, dtype=int, device=self.device)
         self.epochs = wp.full(self.vertex_count, -1, dtype=int, device=self.device)

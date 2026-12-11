@@ -101,6 +101,7 @@ def main():
     parser.add_argument("--backends", nargs="+", choices=("warp", "warp-fast", "meshlet-warp", "st-knn", "bvh8"), default=["warp", "st-knn", "bvh8"])
     parser.add_argument("--skip-quality", action="store_true")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--top-k", type=int, choices=(4, 8), default=4)
     parser.add_argument("--json", type=Path)
     arguments = parser.parse_args()
     if arguments.repeats < 1:
@@ -127,11 +128,11 @@ def main():
         detectors = {}
         for backend in arguments.backends:
             if backend == "warp":
-                detectors[backend] = WarpCollisionDetector(rest, faces, radius)
+                detectors[backend] = WarpCollisionDetector(rest, faces, radius, top_k=arguments.top_k)
             elif backend == "warp-fast":
-                detectors[backend] = WarpCollisionDetector(rest, faces, radius, merged_expansion=False)
+                detectors[backend] = WarpCollisionDetector(rest, faces, radius, merged_expansion=False, top_k=arguments.top_k)
             elif backend == "meshlet-warp":
-                detectors[backend] = WarpMeshletCollisionDetector(rest, faces, radius)
+                detectors[backend] = WarpMeshletCollisionDetector(rest, faces, radius, top_k=arguments.top_k)
             else:
                 detectors[backend] = CudaBaseline(rest, faces, radius, backend=backend)
             np.testing.assert_array_equal(detectors[backend].edges, checker.edges)

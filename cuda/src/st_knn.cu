@@ -1005,50 +1005,37 @@ __global__ void __launch_bounds__(128) st_prop_vt_kernel(
         }
     }
 
-    // 4) Best-first frontier expansion across 4 lanes (fast mode: batched top-2 seeds in one merge)
-    if constexpr (kFastMode) {
+    // 4) Best-first frontier expansion across 4 lanes. The fast budget stops after K-1 = 3 expansions,
+    //    which suffice on a sheet (Lemma 2, applied to faces), instead of one pass over the two nearest
+    //    entries, which falls behind sliding contacts (paper Sec. 4.4).
+    const uint32_t expansions = active
+        ? ((top.slotPacked(0u) != INVALID_ID ? 1u : 0u) + (top.slotPacked(1u) != INVALID_ID ? 1u : 0u) +
+           (top.slotPacked(2u) != INVALID_ID ? 1u : 0u) + (top.slotPacked(3u) != INVALID_ID ? 1u : 0u))
+        : 0u;
+    const uint32_t maxExp = kFastMode ? min(warpMaxU32(expansions), 3u) : warpMaxU32(expansions);
+    uint32_t exp0 = INVALID_ID, exp1 = INVALID_ID, exp2 = INVALID_ID;
+    for (uint32_t j = 0u; j < maxExp; ++j) {
         dirty = false;
-        if (active && top.slotPacked(0u) != INVALID_ID) {
-            const uint32_t s0 = top.slotPacked(0u) & ID_MASK;
-            const uint32_t s1 = (top.slotPacked(1u) != INVALID_ID) ? (top.slotPacked(1u) & ID_MASK) : INVALID_ID;
-            dirty |= evalFaceCand<kAdj>(v, p, ring, vertAdj8Raw, __ldg(faceAdj4 + s0 * 4u + sub), faceGeo, top);
-            if (s1 != INVALID_ID) {
-                dirty |= evalFaceCand<kAdj>(v, p, ring, vertAdj8Raw, __ldg(faceAdj4 + s1 * 4u + sub), faceGeo, top);
+        if (active && j < expansions) {
+            const uint32_t r0 = (top.slotPacked(0u) != INVALID_ID) ? (top.slotPacked(0u) & ID_MASK) : INVALID_ID;
+            const uint32_t r1 = (top.slotPacked(1u) != INVALID_ID) ? (top.slotPacked(1u) & ID_MASK) : INVALID_ID;
+            const uint32_t r2 = (top.slotPacked(2u) != INVALID_ID) ? (top.slotPacked(2u) & ID_MASK) : INVALID_ID;
+            const uint32_t r3 = (top.slotPacked(3u) != INVALID_ID) ? (top.slotPacked(3u) & ID_MASK) : INVALID_ID;
+            uint32_t seed = INVALID_ID;
+            if (r0 != INVALID_ID && r0 != exp0 && r0 != exp1 && r0 != exp2) seed = r0;
+            else if (r1 != INVALID_ID && r1 != exp0 && r1 != exp1 && r1 != exp2) seed = r1;
+            else if (r2 != INVALID_ID && r2 != exp0 && r2 != exp1 && r2 != exp2) seed = r2;
+            else if (r3 != INVALID_ID && r3 != exp0 && r3 != exp1 && r3 != exp2) seed = r3;
+            if (seed != INVALID_ID) {
+                if (j == 0u) exp0 = seed;
+                else if (j == 1u) exp1 = seed;
+                else if (j == 2u) exp2 = seed;
+                const uint32_t adjF = __ldg(faceAdj4 + seed * 4u + sub);
+                dirty = evalFaceCand<kAdj>(v, p, ring, vertAdj8Raw, adjF, faceGeo, top);
             }
         }
         if (__any_sync(0xFFFFFFFFu, dirty)) {
             mergeQuadVtTop(top, trackR2);
-        }
-    } else {
-        const uint32_t expansions = active
-            ? ((top.slotPacked(0u) != INVALID_ID ? 1u : 0u) + (top.slotPacked(1u) != INVALID_ID ? 1u : 0u) +
-               (top.slotPacked(2u) != INVALID_ID ? 1u : 0u) + (top.slotPacked(3u) != INVALID_ID ? 1u : 0u))
-            : 0u;
-        const uint32_t maxExp = warpMaxU32(expansions);
-        uint32_t exp0 = INVALID_ID, exp1 = INVALID_ID, exp2 = INVALID_ID;
-        for (uint32_t j = 0u; j < maxExp; ++j) {
-            dirty = false;
-            if (active && j < expansions) {
-                const uint32_t r0 = (top.slotPacked(0u) != INVALID_ID) ? (top.slotPacked(0u) & ID_MASK) : INVALID_ID;
-                const uint32_t r1 = (top.slotPacked(1u) != INVALID_ID) ? (top.slotPacked(1u) & ID_MASK) : INVALID_ID;
-                const uint32_t r2 = (top.slotPacked(2u) != INVALID_ID) ? (top.slotPacked(2u) & ID_MASK) : INVALID_ID;
-                const uint32_t r3 = (top.slotPacked(3u) != INVALID_ID) ? (top.slotPacked(3u) & ID_MASK) : INVALID_ID;
-                uint32_t seed = INVALID_ID;
-                if (r0 != INVALID_ID && r0 != exp0 && r0 != exp1 && r0 != exp2) seed = r0;
-                else if (r1 != INVALID_ID && r1 != exp0 && r1 != exp1 && r1 != exp2) seed = r1;
-                else if (r2 != INVALID_ID && r2 != exp0 && r2 != exp1 && r2 != exp2) seed = r2;
-                else if (r3 != INVALID_ID && r3 != exp0 && r3 != exp1 && r3 != exp2) seed = r3;
-                if (seed != INVALID_ID) {
-                    if (j == 0u) exp0 = seed;
-                    else if (j == 1u) exp1 = seed;
-                    else if (j == 2u) exp2 = seed;
-                    const uint32_t adjF = __ldg(faceAdj4 + seed * 4u + sub);
-                    dirty = evalFaceCand<kAdj>(v, p, ring, vertAdj8Raw, adjF, faceGeo, top);
-                }
-            }
-            if (__any_sync(0xFFFFFFFFu, dirty)) {
-                mergeQuadVtTop(top, trackR2);
-            }
         }
     }
 
@@ -1414,45 +1401,12 @@ __global__ void __launch_bounds__(128, (!kFastMode && FCD_ST_KNN_SLOTS == 4) ? 7
         dirty = false;
     }
 
-    // 3) VT-Face-Derived EE (fast mode: rotating top-2 per endpoint in 1 pass, fused with Step 2 merge)
+    // 3) VT-Face-Derived EE: every face in both endpoints' VT lists, in both budgets (fast mode: fused
+    //    with the Step 2 merge). Rotating 2 of the 4 slots per endpoint gave 0.35 points less Avg EE
+    //    Crit and saved no GPU time (paper Sec. 4.4).
     const uint32_t eeRevSlot = ((e * 2654435761u) + u.detectCount) & (CAND_STRIDE - 1u);
     bool laneSentRev = false;
-    if constexpr (kFastMode) {
-        const uint32_t rotSlot = 1u + (u.edgeProbePhase % (CAND_STRIDE - 1u));
-        const uint32_t v0_0 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 0u);
-        const uint32_t v0_r = CAND_STRIDE == 4u
-            ? __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + rotSlot)
-            : (active ? __ldg(vtCandOut + u0 * CAND_STRIDE + rotSlot) : INVALID_ID);
-        const uint32_t v0_1 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 1u);
-        const uint32_t v0_b = (v0_r != INVALID_ID) ? v0_r : v0_1;
-        const uint32_t v1_0 = __shfl_sync(0xFFFFFFFFu, myVt1, quadShift + 0u);
-        const uint32_t v1_r = CAND_STRIDE == 4u
-            ? __shfl_sync(0xFFFFFFFFu, myVt1, quadShift + rotSlot)
-            : (active ? __ldg(vtCandOut + u1 * CAND_STRIDE + rotSlot) : INVALID_ID);
-        const uint32_t v1_1 = __shfl_sync(0xFFFFFFFFu, myVt1, quadShift + 1u);
-        const uint32_t v1_b = (v1_r != INVALID_ID) ? v1_r : v1_1;
-        uint32_t f = INVALID_ID;
-        if (active) {
-            if (sub == 0u)      f = v0_0;
-            else if (sub == 1u) f = (v0_b != v0_0) ? v0_b : INVALID_ID;
-            else if (sub == 2u) f = (v1_0 != v0_0 && v1_0 != v0_b) ? v1_0 : INVALID_ID;
-            else                f = (v1_b != v0_0 && v1_b != v0_b && v1_b != v1_0) ? v1_b : INVALID_ID;
-        }
-        if (f != INVALID_ID) {
-            const uint32_t feBase = f * 3u;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 3u; ++k) {
-                const uint32_t fe = __ldg(faceEdges + feBase + k);
-                if (fe < e) {
-                    laneSentRev = true;
-                    atomicExch(&eeRevOut[fe * CAND_STRIDE + ((eeRevSlot + sub + k) & (CAND_STRIDE - 1u))], e);
-                }
-                if (EE_BOTH_SIDES || fe >= e) {
-                    dirty |= evalEdgeCand<kAdj>(e, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, vertAdj8Raw, fe, edgeGeo, top);
-                }
-            }
-        }
-    } else {
+    {
 #if FCD_ST_KNN_SLOTS == 4
         const uint32_t v0_0 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 0u);
         const uint32_t v0_1 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 1u);

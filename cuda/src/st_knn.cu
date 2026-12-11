@@ -1027,6 +1027,69 @@ __global__ void __launch_bounds__(128) st_prop_vt_kernel(
         const uint32_t maxExp = warpMaxU32(expansions);
         uint32_t exp0 = INVALID_ID, exp1 = INVALID_ID, exp2 = INVALID_ID;
         for (uint32_t j = 0u; j < maxExp; ++j) {
+#if FCD_ST_KNN_SLOTS == 8
+            uint32_t candPacked = INVALID_ID;
+            float candDist = trackR2;
+            if (active && j < expansions) {
+                const uint32_t r0 = (top.slotPacked(0u) != INVALID_ID) ? (top.slotPacked(0u) & ID_MASK) : INVALID_ID;
+                const uint32_t r1 = (top.slotPacked(1u) != INVALID_ID) ? (top.slotPacked(1u) & ID_MASK) : INVALID_ID;
+                const uint32_t r2 = (top.slotPacked(2u) != INVALID_ID) ? (top.slotPacked(2u) & ID_MASK) : INVALID_ID;
+                const uint32_t r3 = (top.slotPacked(3u) != INVALID_ID) ? (top.slotPacked(3u) & ID_MASK) : INVALID_ID;
+                uint32_t seed = INVALID_ID;
+                if (r0 != INVALID_ID && r0 != exp0 && r0 != exp1 && r0 != exp2) seed = r0;
+                else if (r1 != INVALID_ID && r1 != exp0 && r1 != exp1 && r1 != exp2) seed = r1;
+                else if (r2 != INVALID_ID && r2 != exp0 && r2 != exp1 && r2 != exp2) seed = r2;
+                else if (r3 != INVALID_ID && r3 != exp0 && r3 != exp1 && r3 != exp2) seed = r3;
+                if (seed != INVALID_ID) {
+                    if (j == 0u) exp0 = seed;
+                    else if (j == 1u) exp1 = seed;
+                    else if (j == 2u) exp2 = seed;
+                    const uint32_t adjF = __ldg(faceAdj4 + seed * 4u + sub);
+                    if (top.worstDist() > 0.0f && adjF != INVALID_ID && !top.containsRaw(adjF)) {
+                        const float4 ga = __ldg(&faceGeo[adjF].a);
+                        const float4 gb = __ldg(&faceGeo[adjF].b);
+                        const float4 gc = __ldg(&faceGeo[adjF].c);
+                        const uint32_t la = __float_as_uint(ga.w);
+                        const uint32_t lb = __float_as_uint(gb.w);
+                        const uint32_t lc = __float_as_uint(gc.w);
+                        if (v != la && v != lb && v != lc) {
+                            const float3 a = make_float3(ga.x, ga.y, ga.z);
+                            const float3 b = make_float3(gb.x, gb.y, gb.z);
+                            const float3 c = make_float3(gc.x, gc.y, gc.z);
+                            const float3 triLo = f3_min(a, f3_min(b, c));
+                            const float3 triHi = f3_max(a, f3_max(b, c));
+                            const float3 zero = make_float3(0.0f, 0.0f, 0.0f);
+                            const float3 gap = f3_max(f3_max(f3_sub(p, triHi), f3_sub(triLo, p)), zero);
+                            if (f3_dot(gap, gap) < top.worstDist()) {
+                                const float d2 = triangleDistSq(a, b, c, p);
+                                if (d2 < top.worstDist()) {
+                                    const bool isLocal = ring.contains(la, v, vertAdj8Raw)
+                                                      || ring.contains(lb, v, vertAdj8Raw)
+                                                      || ring.contains(lc, v, vertAdj8Raw);
+                                    if (!isLocal || d2 < LOCAL_CREASE_R2) {
+                                        candPacked = adjF | (isLocal ? LOCAL_BIT : 0u);
+                                        candDist = d2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (__any_sync(0xFFFFFFFFu, candPacked != INVALID_ID)) {
+                #pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    const uint32_t sp = __shfl_sync(0xFFFFFFFFu, candPacked, quadShift + s);
+                    const float sd = __shfl_sync(0xFFFFFFFFu, candDist, quadShift + s);
+                    if (active && sp != INVALID_ID) {
+                        const uint32_t raw = sp & ID_MASK;
+                        if (!top.containsRaw(raw)) {
+                            top.insert(raw, sd, (sp & LOCAL_BIT) != 0u);
+                        }
+                    }
+                }
+            }
+#else
             dirty = false;
             if (active && j < expansions) {
                 const uint32_t r0 = (top.slotPacked(0u) != INVALID_ID) ? (top.slotPacked(0u) & ID_MASK) : INVALID_ID;
@@ -1049,6 +1112,7 @@ __global__ void __launch_bounds__(128) st_prop_vt_kernel(
             if (__any_sync(0xFFFFFFFFu, dirty)) {
                 mergeQuadVtTop(top, trackR2);
             }
+#endif
         }
     }
 
@@ -1453,39 +1517,25 @@ __global__ void __launch_bounds__(128, (!kFastMode && FCD_ST_KNN_SLOTS == 4) ? 7
             }
         }
     } else {
-#if FCD_ST_KNN_SLOTS == 4
         const uint32_t v0_0 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 0u);
         const uint32_t v0_1 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 1u);
         const uint32_t v0_2 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 2u);
         const uint32_t v0_3 = __shfl_sync(0xFFFFFFFFu, myVt0, quadShift + 3u);
         const bool dupVt1 = (myVt1 == v0_0) || (myVt1 == v0_1) || (myVt1 == v0_2) || (myVt1 == v0_3);
-#endif
         if (active) {
-            #pragma unroll
-            for (uint32_t k = 0u; k < CAND_STRIDE / 4u; ++k) {
-                const uint32_t slot = sub + 4u * k;
-#if FCD_ST_KNN_SLOTS == 4
-                const uint32_t f0 = myVt0, f1 = myVt1;
-                const bool duplicate = dupVt1;
-#else
-                const uint32_t f0 = __ldg(vtCandOut + u0 * CAND_STRIDE + slot);
-                const uint32_t f1 = __ldg(vtCandOut + u1 * CAND_STRIDE + slot);
-                const bool duplicate = f1 != INVALID_ID && matchesVtRow(vtCandOut + u0 * CAND_STRIDE, f1);
-#endif
-                for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                    const uint32_t f = (pass == 0u) ? f0 : (duplicate ? INVALID_ID : f1);
-                    if (f == INVALID_ID) continue;
-                    const uint32_t feBase = f * 3u;
-                    #pragma unroll
-                    for (uint32_t k = 0u; k < 3u; ++k) {
-                        const uint32_t fe = __ldg(faceEdges + feBase + k);
-                        if (fe < e) {
-                            laneSentRev = true;
-                            atomicExch(&eeRevOut[fe * CAND_STRIDE + ((eeRevSlot + slot + k) & (CAND_STRIDE - 1u))], e);
-                        }
-                        if (EE_BOTH_SIDES || fe >= e) {
-                            dirty |= evalEdgeCand<kAdj>(e, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, vertAdj8Raw, fe, edgeGeo, top);
-                        }
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                const uint32_t f = (pass == 0u) ? myVt0 : (dupVt1 ? INVALID_ID : myVt1);
+                if (f == INVALID_ID) continue;
+                const uint32_t feBase = f * 3u;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    const uint32_t fe = __ldg(faceEdges + feBase + k);
+                    if (fe < e) {
+                        laneSentRev = true;
+                        atomicExch(&eeRevOut[fe * CAND_STRIDE + ((eeRevSlot + sub + k) & (CAND_STRIDE - 1u))], e);
+                    }
+                    if (EE_BOTH_SIDES || fe >= e) {
+                        dirty |= evalEdgeCand<kAdj>(e, u0, u1, p0, d1, aLenSq, invA, loP, hiP, adjU0, adjU1, vertAdj8Raw, fe, edgeGeo, top);
                     }
                 }
             }
@@ -1589,6 +1639,66 @@ __global__ void __launch_bounds__(128, (!kFastMode && FCD_ST_KNN_SLOTS == 4) ? 7
         const uint32_t wing2 = (seed2 != INVALID_ID) ? __ldg(edgeAdj8 + seed2 * 8u + sub) : INVALID_ID;
         uint32_t exp0 = INVALID_ID, exp1 = INVALID_ID;
         for (uint32_t j = 0u; j < maxExp; ++j) {
+#if FCD_ST_KNN_SLOTS == 8
+            uint32_t candOe = INVALID_ID;
+            float candDist = trackR2;
+            if (j < expansions) {
+                uint32_t seed = INVALID_ID;
+                if (top.slotId(0u) != INVALID_ID && top.slotId(0u) != exp0 && top.slotId(0u) != exp1) seed = top.slotId(0u);
+                else if (top.slotId(1u) != INVALID_ID && top.slotId(1u) != exp0 && top.slotId(1u) != exp1) seed = top.slotId(1u);
+                else if (top.slotId(2u) != INVALID_ID && top.slotId(2u) != exp0 && top.slotId(2u) != exp1) seed = top.slotId(2u);
+                else if (top.slotId(3u) != INVALID_ID && top.slotId(3u) != exp0 && top.slotId(3u) != exp1) seed = top.slotId(3u);
+                if (seed != INVALID_ID) {
+                    if (j == 0u) exp0 = seed;
+                    else if (j == 1u) exp1 = seed;
+                    const uint32_t ne = (seed == seed1) ? wing1
+                                      : ((seed == seed2) ? wing2 : __ldg(edgeAdj8 + seed * 8u + sub));
+                    if (ne != INVALID_ID) {
+                        if (ne < e) {
+                            atomicExch(&eeRevOut[ne * CAND_STRIDE + ((eeRevSlot + j + sub) & (CAND_STRIDE - 1u))], e);
+                        }
+                        if ((EE_BOTH_SIDES || ne >= e) && top.worstDist() > 0.0f && (EE_BOTH_SIDES ? (ne != e) : (ne > e)) && !top.contains(ne)) {
+                            const float4 gp0 = __ldg(&edgeGeo[ne].p0);
+                            const float4 gp1 = __ldg(&edgeGeo[ne].p1);
+                            const uint32_t v0 = __float_as_uint(gp0.w);
+                            const uint32_t v1 = __float_as_uint(gp1.w);
+                            if (u0 != v0 && u0 != v1 && u1 != v0 && u1 != v1) {
+                                const float3 q0 = make_float3(gp0.x, gp0.y, gp0.z);
+                                const float3 q1 = make_float3(gp1.x, gp1.y, gp1.z);
+                                const float3 d2 = f3_sub(q1, q0);
+                                const float3 qLo = f3_min(q0, q1);
+                                const float3 qHi = f3_max(q0, q1);
+                                const float3 zero = make_float3(0.0f, 0.0f, 0.0f);
+                                const float3 gap = f3_max(f3_max(f3_sub(loP, qHi), f3_sub(qLo, hiP)), zero);
+                                if (f3_dot(gap, gap) < top.worstDist()) {
+                                    const float eLenSq = f3_dot(d2, d2);
+                                    const float invE = (eLenSq > 1.0e-12f) ? (1.0f / eLenSq) : 0.0f;
+                                    const float dist2 = closestEdgeEdgeDistSqFast(p0, d1, aLenSq, invA, q0, d2, eLenSq, invE);
+                                    if (dist2 < top.worstDist()) {
+                                        if (dist2 < LOCAL_CREASE_R2 ||
+                                            !(adjU0.contains(v0, u0, vertAdj8Raw) || adjU0.contains(v1, u0, vertAdj8Raw) ||
+                                              adjU1.contains(v0, u1, vertAdj8Raw) || adjU1.contains(v1, u1, vertAdj8Raw))) {
+                                            candOe = ne;
+                                            candDist = dist2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (__any_sync(0xFFFFFFFFu, candOe != INVALID_ID)) {
+                #pragma unroll
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    const uint32_t soe = __shfl_sync(0xFFFFFFFFu, candOe, quadShift + s);
+                    const float sd = __shfl_sync(0xFFFFFFFFu, candDist, quadShift + s);
+                    if (active && soe != INVALID_ID && !top.contains(soe)) {
+                        top.insert(soe, sd);
+                    }
+                }
+            }
+#else
             dirty = false;
             if (j < expansions) {
                 // The list is sorted by distance: take its first entry not expanded yet.
@@ -1615,6 +1725,7 @@ __global__ void __launch_bounds__(128, (!kFastMode && FCD_ST_KNN_SLOTS == 4) ? 7
             if (__any_sync(0xFFFFFFFFu, dirty)) {
                 mergeQuadEeTop(top, trackR2);
             }
+#endif
         }
     }
 

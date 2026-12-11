@@ -399,6 +399,87 @@ FCD_GPU_FN float fcd_edge_dist_sq_bvh(
     return fcd_dot(diff, diff);
 }
 
+#if defined(__METAL_VERSION__)
+FCD_GPU_FN FcdF3 fcd_select_f3(bool cond, FcdF3 a, FcdF3 b) { return select(b, a, cond); }
+#else
+FCD_GPU_FN FcdF3 fcd_select_f3(bool cond, FcdF3 a, FcdF3 b) { return cond ? a : b; }
+#endif
+
+/* Branchless bounded Ericson Voronoi triangle distance squared (used by meshlet-knn).
+ * Plane-culls faces farther than `r2`, handles collapsed triangles via `fcd_collapsed_tri_dist_sq`,
+ * and selects across Voronoi regions without divergent control flow. */
+FCD_GPU_FN float fcd_tri_dist_sq_bounded_branchless(FcdF3 a, FcdF3 b, FcdF3 c, FcdF3 p, float r2) {
+    const FcdF3 ap = p - a;
+    const FcdF3 ab = b - a;
+    const FcdF3 ac = c - a;
+    const FcdF3 n = fcd_cross(ab, ac);
+    const float nn = fcd_dot(n, n);
+    if (nn <= 0.0f) {
+        float collapsedD2;
+        if (fcd_collapsed_tri_dist_sq(a, b, c, p, collapsedD2)) return collapsedD2;
+    }
+    const float dPlane = fcd_dot(ap, n);
+    if (dPlane * dPlane > r2 * nn) return 1.0e20f;
+
+    const FcdF3 bp = p - b;
+    const FcdF3 cp = p - c;
+    const float d1 = fcd_dot(ab, ap), d2 = fcd_dot(ac, ap);
+    const float d3 = fcd_dot(ab, bp), d4 = fcd_dot(ac, bp);
+    const float d5 = fcd_dot(ab, cp), d6 = fcd_dot(ac, cp);
+    const float vc = d1 * d4 - d3 * d2;
+    const float vb = d5 * d2 - d1 * d6;
+    const float va = d3 * d6 - d5 * d4;
+    const float e43 = d4 - d3, e56 = d5 - d6;
+
+    const bool rA  = (d1 <= 0.0f) & (d2 <= 0.0f);
+    const bool rB  = (d3 >= 0.0f) & (d4 <= d3);
+    const bool rAB = (vc <= 0.0f) & (d1 >= 0.0f) & (d3 <= 0.0f);
+    const bool rC  = (d6 >= 0.0f) & (d5 <= d6);
+    const bool rAC = (vb <= 0.0f) & (d2 >= 0.0f) & (d6 <= 0.0f);
+    const bool rBC = (va <= 0.0f) & (e43 >= 0.0f) & (e56 >= 0.0f);
+
+    FcdF3 orig = bp;
+    FcdF3 dir  = c - b;
+    float num  = e43;
+    float den  = e43 + e56;
+    orig = fcd_select_f3(rAC, ap, orig); dir = fcd_select_f3(rAC, ac, dir); num = fcd_select_f32(rAC, d2,   num); den = fcd_select_f32(rAC, d2 - d6, den);
+    orig = fcd_select_f3(rC,  cp, orig);                                    num = fcd_select_f32(rC,  0.0f, num); den = fcd_select_f32(rC,  1.0f,    den);
+    orig = fcd_select_f3(rAB, ap, orig); dir = fcd_select_f3(rAB, ab, dir); num = fcd_select_f32(rAB, d1,   num); den = fcd_select_f32(rAB, d1 - d3, den);
+    orig = fcd_select_f3(rB,  bp, orig);                                    num = fcd_select_f32(rB,  0.0f, num); den = fcd_select_f32(rB,  1.0f,    den);
+    orig = fcd_select_f3(rA,  ap, orig);                                    num = fcd_select_f32(rA,  0.0f, num); den = fcd_select_f32(rA,  1.0f,    den);
+
+    const float t = (den != 0.0f) ? (num / den) : 0.0f;
+    const FcdF3 diff = fcd_fma3(dir, -t, orig);
+    const float bndD2 = fcd_dot(diff, diff);
+    const float intD2 = (nn > 0.0f) ? ((dPlane * dPlane) / nn) : bndD2;
+    const bool onBnd = (rA | rB | rC | rAB | rAC | rBC) != 0;
+    return fcd_select_f32(onBnd, bndD2, intD2);
+}
+
+/* Branchless cross-product edge-edge distance squared (computes e/invE inline; used by meshlet-knn). */
+FCD_GPU_FN float fcd_edge_dist_sq_branchless(
+    FcdF3 p1, FcdF3 d1, float a, float invA,
+    FcdF3 p2, FcdF3 d2
+) {
+    const FcdF3 r = p1 - p2;
+    const float e = fcd_dot(d2, d2);
+    const float invE = (e > 1.0e-12f) ? (1.0f / e) : 0.0f;
+    const float f = fcd_dot(d2, r);
+    const float c = fcd_dot(d1, r);
+    const float b = fcd_dot(d1, d2);
+    const FcdF3 n = fcd_cross(d1, d2);
+    const float nd = fcd_dot(n, n);
+    float s = (nd > 1.0e-12f * a * e)
+            ? fcd_clamp01(fcd_dot(fcd_cross(d2, r), n) / nd)
+            : 0.0f;
+    const float tRaw = fcd_fma(b, s, f) * invE;
+    const float t = fcd_clamp01(tRaw);
+    s = fcd_select_f32(tRaw >= 1.0f, fcd_clamp01((b - c) * invA), s);
+    s = fcd_select_f32(tRaw <= 0.0f, fcd_clamp01(-c * invA), s);
+    const FcdF3 diff = fcd_fma3(d2, -t, fcd_fma3(d1, s, r));
+    return fcd_dot(diff, diff);
+}
+
 /* ---------- Shared Scalar-Register Sorted Top-4 Caches (PR #20) ---------- */
 
 struct FcdStTop4 {
